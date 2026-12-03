@@ -1,0 +1,191 @@
+{
+  "name": "code-reader",
+  "displayName": "Code Reader",
+  "description": "在 VS Code 中阅读项目源码、查看上下文并检验理解。",
+  "publisher": "code-reader-local",
+  "version": "0.2.5",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "activationEvents": [
+    "onCommand:codeReader.explainSelection",
+    "onCommand:codeReader.explainFunction",
+    "onCommand:codeReader.ask",
+    "onCommand:codeReader.open",
+    "onCommand:codeReader.moveToRight",
+    "onCommand:codeReader.settings",
+    "onCommand:codeReader.indexProject",
+    "onCommand:codeReader.manager",
+    "onView:codeReader.reader"
+  ],
+  "main": "dist/extension.cjs",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeReader.explainSelection",
+        "title": "解释选区",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.explainFunction",
+        "title": "解释当前函数",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.ask",
+        "title": "针对代码提问",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.open",
+        "title": "打开阅读侧栏",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.moveToRight",
+        "title": "移到右侧独立整栏…",
+        "category": "Code Reader",
+        "icon": "$(layout-sidebar-right)"
+      },
+      {
+        "command": "codeReader.settings",
+        "title": "打开设置",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.indexProject",
+        "title": "索引当前项目",
+        "category": "Code Reader"
+      },
+      {
+        "command": "codeReader.manager",
+        "title": "打开管理器",
+        "category": "Code Reader",
+        "icon": "$(settings-gear)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codeReader",
+          "title": "Code Reader",
+          "icon": "media/reader.svg"
+        }
+      ]
+    },
+    "views": {
+      "codeReader": [
+        {
+          "id": "codeReader.reader",
+          "name": "代码伴读",
+          "type": "webview"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "codeReader.moveToRight",
+          "when": "view == codeReader.reader",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codeReader.manager",
+          "when": "view == codeReader.reader",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "codeReader.explainSelection",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "codeReader@1"
+        },
+        {
+          "command": "codeReader.explainFunction",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "codeReader@2"
+        },
+        {
+          "command": "codeReader.ask",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "codeReader@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Code Reader",
+      "properties": {
+        "codeReader.confirmBeforeSend": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "是否在日常讲解、追问和答题反馈前额外弹窗确认。默认关闭：点击发送即提交，通道、模型和报价保留在侧栏；预算、模型匹配和源码校验仍生效。项目规划保留独立确认。"
+        },
+        "codeReader.backendPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Code Reader Rust 后台的绝对可执行文件路径。留空读取管理器配置或使用扩展附带的后台。"
+        },
+        "codeReader.dataDir": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Code Reader 的共享数据目录绝对路径。留空读取管理器配置或使用默认目录。"
+        },
+        "codeReader.managerPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Code Reader 管理器程序的绝对路径。留空读取安装配置或使用后台附近的管理器。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "node build.mjs --tests && node --test dist/tests/*.test.cjs",
+    "package": "vsce package --no-dependencies --target win32-x64",
+    "vscode:prepublish": "npm run check && npm run build"
+  },
+  "dependencies": {
+    "highlight.js": "^11.11.1",
+    "markdown-it": "^14.1.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.96.0",
+    "@types/ws": "^8.5.13",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CeciliaFuld/code-reader.git"
+  },
+  "homepage": "https://github.com/CeciliaFuld/code-reader#readme",
+  "bugs": {
+    "url": "https://github.com/CeciliaFuld/code-reader/issues"
+  }
+}

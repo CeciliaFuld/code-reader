@@ -1,0 +1,53 @@
+flowchart TB
+  subgraph CLIENTS[Windows 本机 · 两个按需打开的界面]
+    VS[VS Code 扩展\nTypeScript Host + Webview\n选区 / 完整函数 / 追问 / 出题反馈]
+    MANAGER[桌面管理器\nRust + Tauri 2 + 本机 WebView2\n安装 / 连接 / 角色 / 知识 / 对话]
+  end
+
+  PAIR[同用户 ACL 命名管道 · 一次性配对票据\n127.0.0.1 随机端口 /pair → 会话令牌 WebSocket RPC]
+  VS --> PAIR
+  MANAGER --> PAIR
+
+  PROJECT[学习项目 · 只读\n代码 / 文件树 / 符号 / 有界片段]
+  DOCS[教学文本与中文资料\nAGENTS / SKILL 作为内容参考\n不进入宿主全局规则]
+  IMPORT[OpenCode 配置导入\n仅连接配置，不执行 OpenCode]
+
+  subgraph CORE[共享 Rust 后台 · Tokio / Axum]
+    INDEX[受限索引\nTree-sitter + 文件/大小上限]
+    CONTEXT[上下文组装\n引用 / 检索 / 源码版本校验]
+    TEACH[教学与反馈\n语法深度 / 两类独立题型]
+    MEMORY[文件对话与版本记忆\n归档 / 草稿 / 失效标记]
+    QUOTE[报价 / 预算 / 取消\n日常点击提交，确认可选\n项目规划单独确认]
+    ROUTER[模型路由\n项目规划 / 日常伴读独立绑定]
+    INDEX --> CONTEXT
+    CONTEXT --> TEACH
+    MEMORY <--> CONTEXT
+    TEACH --> QUOTE --> ROUTER
+  end
+  PAIR <--> CORE
+  PROJECT --> INDEX
+  DOCS --> CONTEXT
+  IMPORT --> ROUTER
+
+  subgraph DATA[本地资料与凭据]
+    SQLITE[SQLite + FTS5\n对话 / 答题 / 记忆 / 本地费用账本]
+    FILES[项目索引与 Markdown\n项目知识框架 / 教学副本 / 导出]
+    KEYS[Windows 凭据管理器\n密钥不放进设置或 SQLite]
+  end
+  CORE <--> SQLITE
+  CORE <--> FILES
+  KEYS --> ROUTER
+
+  subgraph EXTERNAL[主动提交后 · 所选外部模型服务]
+    CLI[隔离 Qoder CLI\n现有登录 / 可选 Node.js\n工具、MCP、hooks 与重试关闭]
+    QODER[Qoder 服务与所选模型]
+    DEEPSEEK[HTTPS · DeepSeek 官方 / 中转\n按各自地址与凭据认证]
+    API[HTTPS · 自定义 API\nChat Completions / Responses / Messages]
+    CLI --> QODER
+  end
+  ROUTER --> CLI
+  ROUTER --> DEEPSEEK
+  ROUTER --> API
+
+  NOTE[同一资料目录共用一个后台；客户端全部离开约 30 秒后退出。\n本地索引不调用 AI；项目框架输入有界，不等于全仓库审计。]
+  CORE --- NOTE

@@ -1,0 +1,21 @@
+{
+  "name": "project-code-reader",
+  "private": true,
+  "version": "0.2.5",
+  "scripts": {
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "test:rust": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Task test",
+    "check:extension": "npm --prefix extension run check",
+    "test:extension": "npm --prefix extension test",
+    "package": "npm --prefix extension run package"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CeciliaFuld/code-reader.git"
+  },
+  "homepage": "https://github.com/CeciliaFuld/code-reader#readme",
+  "bugs": {
+    "url": "https://github.com/CeciliaFuld/code-reader/issues"
+  }
+}

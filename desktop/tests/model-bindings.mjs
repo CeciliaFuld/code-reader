@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+const source = await fs.readFile(new URL('../web/model-bindings.js', import.meta.url), 'utf8');
+const { bindingOptions, choiceKey, updateQoderDefaults } = await import('data:text/javascript,' + encodeURIComponent(source));
+const config = { qoderModel: 'Efficient', roleBindings: { project: { provider: 'qoder', route: 'official', model: 'DeepSeek-V4-Pro' }, daily: { provider: 'qoder', route: 'official', model: 'DeepSeek-Flash' } }, routes: { official: { model: 'deepseek-flash', modelPrices: { 'deepseek-v4-pro': {}, 'deepseek-flash': {} } } } };
+const original = structuredClone(config.roleBindings);
+updateQoderDefaults(config, { qoderModel: 'Qwen4-Max', qoderPath: 'existing-cli.js', qoderRegion: 'international' });
+assert.deepEqual(config.roleBindings, original, '改默认模型不能覆盖独立任务绑定');
+const options = bindingOptions(config, { qoder: ['DeepSeek-V4-Pro', 'DeepSeek-Flash', 'Qwen4-Max'] });
+assert.notEqual(choiceKey(original.project), choiceKey(original.daily));
+for (const choice of Object.values(original)) assert(options.some(([id]) => id === choiceKey(choice)));
+assert.equal(options.filter(([, , choice]) => choice.provider === 'deepseek').length, 2, '一份官方连接可分别选择两个模型');
+console.log('独立任务模型、默认值保留、官方多模型选项通过。');

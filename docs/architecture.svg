@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1230" viewBox="0 0 1600 1230" role="img" aria-labelledby="title desc">
+<title id="title">Code Reader 0.2.5 系统架构</title><desc id="desc">VS Code 侧栏和 Tauri 桌面管理器共用 Rust 后台；项目只读输入，本地 SQLite、Markdown 和凭据管理器分开存储。用户主动提交后才向所选模型服务发送上下文。</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#64748b"/></marker></defs>
+<style>text{font-family:'Microsoft YaHei','Noto Sans CJK SC',Arial,sans-serif;fill:#172b4d}.title{font-size:34px;font-weight:700}.subtitle{font-size:18px;fill:#64748b}.heading{font-size:23px;font-weight:700}.body{font-size:19px;fill:#334155}.small{font-size:17px;fill:#475569}.tag{font-size:16px;fill:#0f766e;font-weight:700}.edge{fill:none;stroke:#64748b;stroke-width:2.5;marker-end:url(#arrow)}</style>
+<rect width="1600" height="1230" fill="#f8fafc"/>
+<text x="50" y="59" class="title">Code Reader 代码伴读 · 系统架构</text>
+<text x="50" y="94" class="subtitle">v0.2.5 · Windows x64 · 本地双界面 / 共享核心 / 自选模型</text>
+<rect x="50" y="125" width="720" height="180" rx="15" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+<text x="76" y="163" class="heading">VS Code 代码伴读侧栏</text>
+<text x="76" y="199" class="body">TypeScript 扩展宿主 + Webview</text>
+<text x="76" y="229" class="body">选区 / 完整函数 · 追问 · 两类出题与反馈</text>
+<text x="76" y="272" class="small">编辑器内日常阅读 · 默认点击即提交，确认可选</text>
+<rect x="810" y="125" width="740" height="180" rx="15" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.5"/>
+<text x="836" y="163" class="heading">Windows 桌面管理器</text>
+<text x="836" y="199" class="body">Rust + Tauri 2 + 本机 WebView2</text>
+<text x="836" y="229" class="body">安装与环境 · 连接 / 角色 · 知识框架 · 对话管理</text>
+<text x="836" y="272" class="small">HTML/CSS/JS 随 EXE 嵌入 · 无额外前端服务器</text>
+<path d="M 410 305 L 410 327 L 610 327 L 610 349" class="edge"/>
+<path d="M 1180 305 L 1180 327 L 960 327 L 960 349" class="edge"/>
+<rect x="410" y="349" width="750" height="62" rx="10" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="433" y="375" class="small">同用户命名管道 / 一次性票据 → 本机随机端口配对</text>
+<text x="433" y="399" class="small">127.0.0.1 · 会话令牌 WebSocket RPC</text>
+<path d="M 785 411 L 785 443" class="edge"/>
+<rect x="50" y="443" width="300" height="370" rx="15" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.5"/>
+<text x="74" y="485" class="heading">学习输入 · 只读</text>
+<text x="74" y="527" class="body">本地代码与项目文件</text>
+<text x="74" y="557" class="body">目录 / 符号 / 有界片段</text>
+<text x="74" y="612" class="body">教学文本与中文资料</text>
+<text x="74" y="642" class="body">AGENTS / SKILL 内容参考</text>
+<text x="74" y="704" class="small">OpenCode 连接配置导入</text>
+<text x="74" y="744" class="tag">不执行项目或 OpenCode</text>
+<text x="74" y="772" class="tag">不自动改业务代码</text>
+<rect x="410" y="443" width="750" height="370" rx="15" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="435" y="483" class="heading">共享 Rust 后台</text>
+<text x="885" y="482" class="small">Tokio / Axum</text>
+<rect x="435" y="509" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="451" y="539" class="body">受限索引</text>
+<text x="451" y="569" class="small">Tree-sitter · 文件/大小上限</text>
+<rect x="795" y="509" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="811" y="539" class="body">上下文与来源</text>
+<text x="811" y="569" class="small">引用 · 检索 · 源码版本校验</text>
+<rect x="435" y="607" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="451" y="637" class="body">教学与答题反馈</text>
+<text x="451" y="667" class="small">语法深度 · 两类题独立开关</text>
+<rect x="795" y="607" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="811" y="637" class="body">文件对话与版本记忆</text>
+<text x="811" y="667" class="small">草稿 · 归档恢复 · 失效标记</text>
+<rect x="435" y="705" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="451" y="735" class="body">报价 / 预算 / 取消</text>
+<text x="451" y="765" class="small">日常直接提交 · 规划另确认</text>
+<rect x="795" y="705" width="340" height="84" rx="9" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="811" y="735" class="body">模型路由与任务角色</text>
+<text x="811" y="765" class="small">项目规划模型 / 日常模型</text>
+<path d="M 350 565 L 410 565" class="edge"/>
+<text x="354" y="552" class="tag">读取</text>
+<rect x="1220" y="443" width="330" height="370" rx="15" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.5"/>
+<text x="1243" y="485" class="heading">本地资料与凭据</text>
+<text x="1243" y="527" class="body">SQLite + FTS5</text>
+<text x="1243" y="557" class="body">对话 / 答题 / 记忆 / 账本</text>
+<text x="1243" y="611" class="body">项目索引与 Markdown</text>
+<text x="1243" y="641" class="body">知识框架 / 教学副本 / 导出</text>
+<text x="1243" y="705" class="body">Windows 凭据管理器</text>
+<text x="1243" y="735" class="body">密钥不写入设置或 SQLite</text>
+<path d="M 1160 565 L 1220 565" class="edge"/>
+<path d="M 1220 660 L 1160 660" class="edge"/>
+<path d="M 965 813 L 965 855 L 585 855 L 585 897" class="edge"/>
+<path d="M 965 855 L 975 855 L 975 897" class="edge"/>
+<path d="M 965 855 L 1370 855 L 1370 897" class="edge"/>
+<rect x="50" y="873" width="300" height="224" rx="15" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="74" y="910" class="heading">外部发送边界</text>
+<text x="74" y="952" class="small">主动提交后才发送代码</text>
+<text x="74" y="983" class="small">认证发送给配置的服务</text>
+<text x="74" y="1014" class="small">失败不自动重试或换模型</text>
+<text x="74" y="1064" class="tag">服务商费用由使用者承担</text>
+<rect x="410" y="897" width="350" height="200" rx="15" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+<text x="432" y="935" class="heading">隔离 Qoder CLI</text>
+<text x="432" y="973" class="body">现有登录 · 可选 Node.js</text>
+<text x="432" y="1003" class="body">→ Qoder 服务与所选模型</text>
+<text x="432" y="1044" class="small">关闭工具 / MCP / hooks</text>
+<text x="432" y="1069" class="small">关闭重试与会话持久化</text>
+<rect x="800" y="897" width="350" height="200" rx="15" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.5"/>
+<text x="822" y="935" class="heading">DeepSeek 连接</text>
+<text x="822" y="973" class="body">HTTPS · 官方或中转</text>
+<text x="822" y="1003" class="body">各自地址 / 模型 / 凭据</text>
+<text x="822" y="1051" class="small">价格手动核对 · 本地用量记录</text>
+<rect x="1190" y="897" width="360" height="200" rx="15" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.5"/>
+<text x="1212" y="935" class="heading">自定义 HTTPS API</text>
+<text x="1212" y="973" class="body">OpenAI Chat Completions</text>
+<text x="1212" y="1003" class="body">OpenAI Responses</text>
+<text x="1212" y="1033" class="body">Anthropic Messages</text>
+<text x="50" y="1150" class="small">同一资料目录共用一个后台 · 全部客户端退出约 30 秒后后台自退</text>
+<text x="50" y="1185" class="small">本地索引不调用 AI；项目框架由用户手动生成，输入有界，不等于全仓库审计。</text>
+</svg>

@@ -1,0 +1,12 @@
+**/.gitignore
+**/.vscodeignore
+node_modules/**
+.npm-cache/**
+src/**
+test/**
+dist/tests/**
+dist/smoke/**
+build.mjs
+tsconfig.json
+package-lock.json
+*.vsix

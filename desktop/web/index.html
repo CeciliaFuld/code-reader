@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Reader 管理器</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <img class="brand-mark" src="assets/cover.png" width="38" height="38" alt="">
+      <div><strong>Code Reader</strong><span>桌面管理器</span></div>
+    </div>
+    <nav aria-label="管理器导航">
+      <button data-page="memory" aria-current="page"><span>知识与记忆</span><kbd>Ctrl 1</kbd></button>
+      <button data-page="conversations"><span>原始对话</span><kbd>Ctrl 2</kbd></button>
+      <button data-page="connections"><span>AI 连接</span><kbd>Ctrl 3</kbd></button>
+      <button data-page="setup"><span>安装与环境</span><kbd>Ctrl 4</kbd></button>
+    </nav>
+    <div class="sidebar-footer"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">待连接</span></div>
+  </aside>
+  <main>
+    <div class="workspace">
+      <section id="cover" class="cover" aria-label="Code Reader 封面">
+        <div class="cover-copy">
+          <p class="eyebrow">CODE READER <span>/ 项目内代码伴读</span></p>
+          <p class="cover-title">把代码读懂，<br>把理解留下。</p>
+          <p class="cover-description">一个文件，一段持续的对话。连接项目上下文，沿着代码找到答案。</p>
+          <ol class="cover-steps" aria-label="开始使用的三个步骤">
+            <li><span>01</span> 安装侧栏</li>
+            <li><span>02</span> 连接模型</li>
+            <li><span>03</span> 选区伴读</li>
+          </ol>
+          <div class="actions cover-actions">
+            <button class="primary" type="button" data-cover-page="setup">开始配置</button>
+            <button type="button" data-cover-page="connections">配置 AI</button>
+          </div>
+        </div>
+        <figure class="cover-art">
+          <img src="assets/cover.png" width="380" height="382" alt="用户选定的像素风角色封面">
+          <figcaption>LEARN · RECALL · REMEMBER</figcaption>
+        </figure>
+      </section>
+      <div id="notice" role="status" hidden></div>
+      <section id="page" aria-label="当前管理页面" aria-busy="true" tabindex="-1"></section>
+    </div>
+  </main>
+</body>
+</html>

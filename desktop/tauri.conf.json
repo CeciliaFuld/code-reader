@@ -1,0 +1,26 @@
+{
+  "productName": "Code Reader Manager",
+  "version": "0.2.5",
+  "identifier": "local.code-reader.manager",
+  "build": { "frontendDist": "web" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "label": "main",
+      "create": false,
+      "title": "Code Reader 管理器",
+      "theme": "Dark",
+      "width": 1160,
+      "height": 760,
+      "minWidth": 620,
+      "minHeight": 520
+    }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "windows": { "webviewInstallMode": { "type": "skip" } }
+  }
+}
