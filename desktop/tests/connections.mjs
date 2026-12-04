@@ -16,7 +16,7 @@ const mock = `
 let saved=${JSON.stringify(fixture)};const calls=[];const catalog=${JSON.stringify(catalog)};
 window.__TAURI__={core:{Channel:class{},invoke:async(name,{method,params}={})=>{
   if(name!=='backend_call')throw Error('Unexpected native command');calls.push({method,params});
-  if(method==='settings.get')return {config:structuredClone(saved),keyStatus:{},modelCapabilities:{catalogRefresh:true}};
+  if(method==='settings.get')return {config:structuredClone(saved),keyStatus:{},modelCapabilities:{catalogRefresh:true,deepseekCatalogRefresh:true}};
   if(method==='settings.set'){saved=structuredClone(params.config);return {};}
   if(method==='models')return structuredClone(catalog);
   if(method==='usage')return {qoder:{planRemaining:75,addOnRemaining:25,source:'qoderControl'},ledger:{byModel:[]}};
@@ -54,6 +54,7 @@ try {
  check(saved.roleBindings.daily.provider==='deepseek','日常通道未保存');
  await click('刷新可用模型目录');
  check(calls.some(c=>c.method==='models'&&c.params.refresh===true),'刷新未强制重读目录');
+ check(notice.textContent.includes('DeepSeek 官方 1 个，中转 1 个'),'刷新结果未分通道显示');
  [project,daily]=roleCards();change(daily.querySelector('select'),'workbuddy:cn');
  check(daily.querySelectorAll('select')[1].textContent.includes('国内示例 · x0.8'),'WorkBuddy 地区目录或倍率缺失');
  const auto=[...page.querySelectorAll('label')].find(l=>l.textContent.includes('打开管理器时检查'))?.querySelector('input');check(auto&&!auto.checked,'自动签到不应默认启用');

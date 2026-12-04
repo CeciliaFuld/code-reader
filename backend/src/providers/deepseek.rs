@@ -117,7 +117,7 @@ async fn request_models(cache_key: ModelCacheKey, key: &str) -> Result<Vec<Strin
     Ok(models)
 }
 
-pub(super) fn cached_models(config: &ProviderConfig, route: &str) -> Result<Vec<String>> {
+fn cached_models(config: &ProviderConfig, route: &str) -> Result<Vec<String>> {
     if !MODELS.lock().unwrap().keys().any(|key| key.route == route) {
         return Ok(Vec::new());
     }
@@ -129,6 +129,24 @@ pub(super) fn cached_models(config: &ProviderConfig, route: &str) -> Result<Vec<
         .filter(|(stored, _)| stored.elapsed() < MODEL_TTL)
         .map(|(_, models)| models.clone())
         .unwrap_or_default())
+}
+
+pub(super) async fn list_models(
+    config: &ProviderConfig,
+    route: &str,
+    refresh: bool,
+    saved: &[String],
+) -> Result<Vec<String>> {
+    if refresh {
+        // 用户刷新的是各通道的真实目录；不能只重读上次测试留下的缓存。
+        return Ok(test_connection(config, route).await?.models);
+    }
+    let cached = cached_models(config, route)?;
+    Ok(if cached.is_empty() {
+        saved.to_vec()
+    } else {
+        cached
+    })
 }
 
 pub(super) async fn test_connection(
@@ -186,6 +204,24 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn opening_catalog_preserves_saved_route_models_without_authentication() {
+        let config = ProviderConfig::default();
+        let saved = vec!["deepseek-flash".into(), "deepseek-v4-pro".into()];
+        assert_eq!(
+            list_models(&config, "official", false, &saved)
+                .await
+                .unwrap(),
+            saved
+        );
+        assert_eq!(
+            list_models(&config, "relay", false, &saved[..1])
+                .await
+                .unwrap(),
+            saved[..1]
+        );
+    }
 
     #[test]
     fn sse_fragmentation_filters_reasoning_and_reads_final_usage() {

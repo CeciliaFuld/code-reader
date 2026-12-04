@@ -634,9 +634,11 @@ pub async fn list_models(config: &ProviderConfig, data: &Path, refresh: bool) ->
         qoder::invalidate_models(config);
     }
     let saved = catalog_cache::load(data, config);
-    let qoder = qoder::list_models(config).await;
-    let official = deepseek::cached_models(config, "official");
-    let relay = deepseek::cached_models(config, "relay");
+    let (qoder, official, relay) = tokio::join!(
+        qoder::list_models(config),
+        deepseek::list_models(config, "official", refresh, &saved.official),
+        deepseek::list_models(config, "relay", refresh, &saved.relay),
+    );
     let mut catalog = ModelCatalog {
         qoder: vec![],
         qoder_details: vec![],

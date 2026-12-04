@@ -1138,7 +1138,7 @@ impl App {
                     tx,
                     &r.id,
                     "result",
-                    json!({"config":config,"keyStatus":keys,"teachingCapabilities":{"quizTypes":true},"modelCapabilities":{"catalogRefresh":true,"qoderControl":true,"workbuddy":true}}),
+                    json!({"config":config,"keyStatus":keys,"teachingCapabilities":{"quizTypes":true},"modelCapabilities":{"catalogRefresh":true,"deepseekCatalogRefresh":true,"qoderControl":true,"workbuddy":true}}),
                 );
             }
             "settings.set" => {

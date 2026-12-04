@@ -38,6 +38,10 @@ CLI 在独立工作目录运行，关闭工具、MCP、hooks、自动重试及�
 
 模型下拉显示的 x 倍率是相对参考，不是固定的“每问一次扣几分”。实际扣分使用结果的累计 `total_credits`，不会再加一次上游模型分项。若上游提供，会同时保留 `modelUsage`、输入/输出及缓存读数；缺失字段不填 0。“按模型”账本按本次所选模型分组，Auto 的上游分项需查看对应轮次。
 
+## 刷新 DeepSeek 目录
+
+在 **任务与模型分工 → 刷新可用模型目录** 可同时请求 Qoder、DeepSeek 官方和中转的实时目录。普通打开页面保留已有 DeepSeek 缓存，失败按通道提示。目录返回实际 API ID：官方 `deepseek-flash` 对应 V4.1 Flash，`deepseek-v4-pro` 对应 V4 Pro（[官方目录说明](https://api-docs.deepseek.com/api/list-models/)）。中转按其实际返回 ID 选择，不能把官方模型表直接套到中转。读取目录不填写或更新价格，不发起生成。
+
 ## WorkBuddy（可选）
 
 1. 安装并登录自己的官方 WorkBuddy 国内版或国际版，准备现有 Node.js 20+。Code Reader 不代为安装、注册或登录。

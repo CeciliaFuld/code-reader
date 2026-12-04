@@ -392,7 +392,7 @@ const protocolNames = {
 async function connections(turn) {
   const { config, keyStatus = {}, modelCapabilities } = await rpc('settings.get');
   if (turn !== generation) return;
-  if (!modelCapabilities?.catalogRefresh) {
+  if (!modelCapabilities?.deepseekCatalogRefresh) {
     page.replaceChildren(heading('需要重启后台', '检测到旧后台。请关闭管理器与使用伴读的 VS Code 窗口，等待约 30 秒，再从新版入口打开；已有资料与密钥会保留。'));
     return;
   }
@@ -466,7 +466,10 @@ async function connections(turn) {
   }
   async function loadModels(refresh = false) {
     modelCatalog = await rpc('models', { refresh });
-    if (turn === generation) renderRoles();
+    if (turn === generation) {
+      renderRoles();
+      if (refresh) message(`目录读取完成：Qoder ${modelCatalog.qoder?.length ?? 0} 个，DeepSeek 官方 ${modelCatalog.official?.length ?? 0} 个，中转 ${modelCatalog.relay?.length ?? 0} 个。${modelCatalog.warnings?.length ? '部分通道有提示，请展开“模型目录提示”核对。' : ''}模型可选不代表价格已配置，生成前仍需保存价格。`);
+    }
   }
   function keyEditor(route) {
     const credential = input('', { type: 'password', autocomplete: 'new-password', placeholder: keyStatus?.[route] ? '已保存，可替换' : '输入密钥' });
