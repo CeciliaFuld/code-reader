@@ -1,3 +1,11 @@
+import workbuddyFamilies from '../../profiles/workbuddy-model-families.json';
+
+export function isChineseWorkBuddyModel(model: string): boolean {
+  const id = model.toLowerCase();
+  return workbuddyFamilies.some(family => id.startsWith(family) &&
+    (id.length === family.length || /^[0-9._:/-]/.test(id.slice(family.length))));
+}
+
 export type Route = 'official' | 'relay';
 export type Choice =
   | { provider: 'qoder' | 'deepseek'; route: Route; model: string }

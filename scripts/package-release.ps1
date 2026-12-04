@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $root 'desktop/tauri.conf.json') -Raw | ConvertFrom-Json).version
+$managerVersion = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $ManagerExe).Path).VersionInfo.FileVersion
+if(-not $managerVersion -or [version]$managerVersion -ne [version]$version) {
+    throw '管理器 EXE 版本与发布清单不一致，请等待本轮构建完成后打包。'
+}
 $bundle = Join-Path $root ('artifacts/code-reader-desktop-' + $version)
 New-Item -ItemType Directory -Path $bundle -Force | Out-Null
 $files = [ordered]@{

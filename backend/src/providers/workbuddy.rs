@@ -14,6 +14,56 @@ use tokio_util::sync::CancellationToken;
 const WORKER: &str = include_str!("../../../vendor/workbuddy/worker.mjs");
 const CORE: &str = include_str!("../../../vendor/workbuddy/workbuddy-core.mjs");
 
+pub(super) fn is_chinese_model(model: &str) -> bool {
+    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../profiles/workbuddy-model-families.json"
+        ))
+        .expect("内置模型系列列表有效")
+    });
+    let model = model.to_ascii_lowercase();
+    FAMILIES.iter().any(|family| {
+        model.strip_prefix(family.as_str()).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_digit() || "-_.:/".contains(c))
+        })
+    })
+}
+
+#[cfg(test)]
+mod model_filter_tests {
+    use super::*;
+    #[test]
+    fn only_recognized_chinese_families_are_selectable() {
+        for model in [
+            "deepseek-v4.1-flash",
+            "qwen4-max",
+            "kimi-k3.1-pro",
+            "glm-5.4",
+            "minimax-m4",
+            "hy4flash-free",
+            "step-5",
+        ] {
+            assert!(is_chinese_model(model), "{model}");
+        }
+        for model in [
+            "gpt-6.2-sol",
+            "gemini-4-hydrogen",
+            "claude-opus",
+            "grok-4.7",
+            "fast-model",
+            "balanced-model",
+            "primary-model",
+            "max-model",
+            "hybrid-gpt",
+            "unknown",
+        ] {
+            assert!(!is_chinese_model(model), "{model}");
+        }
+    }
+}
+
 async fn execute(
     request: Value,
     directory: &Path,
@@ -171,6 +221,10 @@ pub(super) async fn account_action(
         None,
     )
     .await?;
+    // 筛选新目录；不明确厂商的 Auto/Fast/Max 等路由不会作为中国模型展示。
+    if let Some(models) = value["models"].as_array_mut() {
+        models.retain(|model| model["id"].as_str().is_some_and(is_chinese_model));
+    }
     if value["checkin"]["todayCheckedIn"] == true && matches!(operation, "checkin" | "startup") {
         std::fs::write(
             &receipt_path,

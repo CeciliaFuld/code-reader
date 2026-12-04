@@ -462,6 +462,10 @@ pub fn validate_project_policy(
 pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> Result<Quote> {
     validate_config(config)?;
     validate_choice(config, choice)?;
+    ensure!(
+        choice.provider != "workbuddy" || workbuddy::is_chinese_model(&choice.model),
+        "WorkBuddy 当前仅保留中国厂商模型，请重新选择模型"
+    );
     let input = prompt.len() as u64 + 32;
     let output = config.max_output_tokens;
     let mut destination = None;
@@ -904,6 +908,22 @@ mod tests {
         assert!(config.role_bindings.project.is_none());
         assert!(config.role_bindings.daily.is_none());
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn removed_workbuddy_choice_cannot_generate_but_old_settings_still_load() {
+        let mut config = ProviderConfig::default();
+        config.workbuddy.enabled = true;
+        let mut choice = ProviderChoice {
+            provider: "workbuddy".into(),
+            route: "global".into(),
+            model: "gpt-6.1-sol".into(),
+        };
+        config.role_bindings.daily = Some(choice.clone());
+        assert!(validate_config(&config).is_ok());
+        assert!(quote(&config, &choice, "fixture").is_err());
+        choice.model = "deepseek-v4.1-flash".into();
+        assert!(quote(&config, &choice, "fixture").is_ok());
     }
 
     #[test]

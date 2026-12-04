@@ -1,6 +1,6 @@
 
 import { renderMarkdown } from './markdown';
-import { choiceLabel, defaultTeaching, pricedModel, pricedModels } from './protocol';
+import { choiceLabel, defaultTeaching, pricedModel, pricedModels, isChineseWorkBuddyModel } from './protocol';
 import type { Choice, Config, PanelState, PanelTurn, ProjectPolicy, QoderManual, RequestUsage, Route, RouteConfig, Tab, TeachingOptions } from './protocol';
 
 declare function acquireVsCodeApi(): { postMessage(message: object): void };
@@ -85,7 +85,7 @@ function modelOptions(channel: string, selected: string, view: PanelState, pickD
   const workbuddy = channel.startsWith('workbuddy:');
   const configured = qoder ? view.settings?.config.qoderModel || 'Efficient' :
     pricedModel(view.settings?.config, channelChoice(channel, selected));
-  const available = workbuddy ? [...new Set([selected, ...(view.models?.workbuddy?.[channel.slice(10)] ?? []).map(item => item.id)].filter(Boolean))] : qoder ?
+  const available = workbuddy ? [...new Set([selected, ...(view.models?.workbuddy?.[channel.slice(10)] ?? []).map(item => item.id)].filter(isChineseWorkBuddyModel))] : qoder ?
     [...new Set([selected, configured, ...(view.models?.qoder || [])].filter(Boolean))] :
     pricedModels(view.settings?.config, channelChoice(channel, selected));
   const fallback = pickDefault || qoder ? configured : '';
@@ -95,7 +95,7 @@ function modelOptions(channel: string, selected: string, view: PanelState, pickD
       const detail = qoder ? view.models?.qoderDetails?.find(item => item.id === name || item.name === name) : workbuddy ? view.models?.workbuddy?.[channel.slice(10)]?.find(item => item.id === name) : undefined;
       return new Option(detail ? detail.name + (detail.creditMultiplier == null ? '' : ' · x' + detail.creditMultiplier + ' 参考倍率') : name, name);
     }));
-    if (!value) model.prepend(new Option(available.length ? '请选择模型' : '请先设置模型和价格', ''));
+    if (!value) model.prepend(new Option(available.length ? '请选择模型' : workbuddy ? '请先读取 WorkBuddy 模型目录' : '请先设置模型和价格', ''));
     model.value = value;
   }
 }
@@ -196,6 +196,7 @@ function paintComposer(view: PanelState, switched: boolean) {
   text('selected-model', [choiceLabel(view.choice, view.settings?.config.connections), view.choice.model].filter(Boolean).join(' · '));
   actionButton('models').hidden = false;
   const pricingMessage = channel === 'qoder' || view.choice.model ? '' :
+    channel.startsWith('workbuddy:') ? '请选择一个中国厂商模型。' :
     channel.startsWith('api:') ? '请在管理器的 AI 连接中设置模型和输入、输出单价。' :
       '请在侧栏设置中填写模型和输入、输出单价。';
   status('models-warning', channel === 'qoder' ? view.models?.warnings.join('\n') || '' : pricingMessage);

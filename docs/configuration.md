@@ -44,6 +44,8 @@ CLI 在独立工作目录运行，关闭工具、MCP、hooks、自动重试及�
 
 ## WorkBuddy（可选）
 
+WorkBuddy 模型选择只显示明确属于中国厂商的系列，例如 DeepSeek、Qwen、Kimi、GLM、MiniMax、混元、Step。GPT、Gemini、Claude、Grok 及 Fast/Balanced/Max 等无法确定厂商的自动路由隐藏；旧缓存和旧选择同样筛选。若原角色选的是已移除模型，请重新选择保留模型并保存，不会自动替换为另一项。筛选只作用于 Code Reader 的 WorkBuddy 通道，不修改官方账户或历史对话。
+
 1. 安装并登录自己的官方 WorkBuddy 国内版或国际版，准备现有 Node.js 20+。Code Reader 不代为安装、注册或登录。
 2. 管理器 **AI 连接 → WorkBuddy 模型与积分** 勾选启用并保存。可选填写已有 DSH 的 DLC 资料目录以复用其中单个 WorkBuddy 登录；不展示登录值，不配置 DSH 模型或创建 DSH 会话。多个账号时不自动挑选或轮换，应使用官方客户端当前登录的目标账号。
 3. 点击对应地区的模型/积分查询。只有实际返回的目录才进入角色模型下拉；若提示没有可用登录，先在原客户端登录后重试，不要把登录文件或令牌贴进 issue。

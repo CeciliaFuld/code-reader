@@ -2,7 +2,7 @@
 
 把本地项目变成可以持续追问、回看和检验理解的阅读材料。Code Reader 由 **VS Code 伴读侧栏、Windows 桌面管理器和共享 Rust 后台**组成：先建立代码索引，再围绕选区或完整函数解释、追问、出题和反馈。
 
-**当前本地试用版本：0.2.8，Windows x64；公开预览版仍为 0.2.7。** WorkBuddy 管理器入口仍待用户验收。 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
+**当前本地试用版本：0.2.9，Windows x64；公开预览版仍为 0.2.7。** WorkBuddy 已由用户确认可见；新筛选在客户端重开后生效。 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
 
 [下载已发布版本](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.7) · [完整配置说明](docs/configuration.md) · [人工验收流程](docs/manual-test.md) · [架构说明](docs/architecture.md) · [版本记录](CHANGELOG.md)
 
@@ -31,7 +31,7 @@
 
 ### 2. 解压并安装侧栏
 
-1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.8.zip`，解压到自己可读写的固定目录。
+1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.9.zip`，解压到自己可读写的固定目录。
 2. 保留 `code-reader-manager.exe`、`code-reader-backend.exe` 和 `code-reader.vsix` 在同一目录，运行管理器。
 3. 进入 **安装与环境**，核对 VS Code 路径、此包的 VSIX 和日常使用的 VS Code 配置文件，点击 **确认安装**。也可在 VS Code 扩展菜单中选择 **从 VSIX 安装…**。
 4. 默认资料目录是 `%LOCALAPPDATA%/CodeReader/data`。管理器与侧栏必须使用同一资料目录；自定义位置和故障处理见[配置说明](docs/configuration.md#资料目录与两端连接)。
@@ -85,7 +85,7 @@
 - 模型服务费用由用户自行承担。API 需填写模型输入、输出价格后才允许生成；空白价格不会按免费处理。报价是估算，最终以服务商账单为准。本地账本只记录本应用，账户总余额以实时查询或服务商账单为准。
 - Qoder 使用支持 SDK daemon v2 的现有 CLI（本次验证 1.1.101），通过不启动模型任务的控制请求读取额度。账户额度、本应用按所选模型的结算、上游返回的模型分项、参考倍率分别显示，不能相互代替；旧账本不会补猜模型。
 - 本地保存不等于离线推理：解释、反馈、规划会发送必要代码和上下文。只向有权使用的服务发送有权分享的项目。OpenCode 只导入连接配置，不运行 OpenCode，也不会把教学文件安装为宿主全局指令。
-- v0.2.8 已通过单元检查、模拟模型集成、AI 连接表单 DOM 验收，以及真实 EXE 的隐藏启动和目录/额度 RPC 检查；新后台也已实际读取 Qoder 模型与余额。全新 Windows 机器安装、可见界面完整操作、真实生成质量/延迟/计费仍需按[人工流程](docs/manual-test.md)验收。
+- v0.2.9 已通过单元检查、模拟模型集成、AI 连接表单 DOM 验收，以及真实 EXE 的隐藏启动和目录/额度 RPC 检查；新后台也已实际读取 Qoder 模型与余额。全新 Windows 机器安装、可见界面完整操作、真实生成质量/延迟/计费仍需按[人工流程](docs/manual-test.md)验收。
 - 不含 OCR、代码运行沙箱、自动业务代码修改、自动环境下载、远程 SSH/WSL 或 macOS/Linux 支持。AI 讲解和评分可能有误，应回到源码核对。
 - WorkBuddy 组件来自 MIT 项目 `dsh-connect-workbuddy` 5.31.3 的独立上游模块，不启动 DSH 会话或调用 DeepSeek 模型。它使用客户端接口，可能随上游调整；国际版现有登录、模型与余额已只读验证，真实生成和签到到账尚未验证，不保证开启软件就能获得积分。
 
@@ -100,7 +100,7 @@ npm --prefix extension ci
 npm --prefix extension run package
 ./scripts/desktop-build.ps1 -Task stage `
   -BackendExe ./target/release/code-reader-backend.exe `
-  -Vsix ./extension/code-reader-win32-x64-0.2.8.vsix
+  -Vsix ./extension/code-reader-win32-x64-0.2.9.vsix
 ```
 
 原生管理器输出在 `desktop/target/release/`，便携包输出在 `artifacts/`。源码、工具链版本和平台会影响二进制哈希；本次发布资产的校验值见 Release 附件。

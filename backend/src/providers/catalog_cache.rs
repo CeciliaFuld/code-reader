@@ -33,7 +33,13 @@ pub(super) fn load(data: &Path, config: &ProviderConfig) -> ModelCatalog {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
         .filter(|snapshot| snapshot.identity == identity(config))
-        .map(|snapshot| snapshot.catalog)
+        .map(|mut snapshot| {
+            // 升级前的缓存同样遵守筛选，不能重新带回 GPT/Gemini 等已移除选项。
+            for models in snapshot.catalog.workbuddy.values_mut() {
+                models.retain(|model| super::workbuddy::is_chinese_model(&model.id));
+            }
+            snapshot.catalog
+        })
         .unwrap_or_else(|| ModelCatalog {
             qoder: vec![],
             qoder_details: vec![],
@@ -60,6 +66,40 @@ pub(super) fn save(data: &Path, config: &ProviderConfig, catalog: &ModelCatalog)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_workbuddy_cache_does_not_restore_removed_models_or_filter_other_providers() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let config = ProviderConfig::default();
+        let mut catalog = load(temp.path(), &config);
+        catalog.qoder = vec!["GPT-6.1-Sol".into()];
+        let model = |id: &str| super::super::CreditModelInfo {
+            id: id.into(),
+            name: id.into(),
+            credit_multiplier: None,
+            is_free: None,
+        };
+        catalog.workbuddy.insert(
+            "global".into(),
+            vec![
+                model("gpt-6.1-sol"),
+                model("deepseek-v4.1-flash"),
+                model("gemini-4-hydrogen"),
+                model("max-model"),
+            ],
+        );
+        save(temp.path(), &config, &catalog)?;
+        let restored = load(temp.path(), &config);
+        assert_eq!(
+            restored.workbuddy["global"]
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deepseek-v4.1-flash"]
+        );
+        assert_eq!(restored.qoder, vec!["GPT-6.1-Sol"]);
+        Ok(())
+    }
     #[test]
     fn preserves_catalog_across_restart_but_not_across_destinations() -> Result<()> {
         let temp = tempfile::tempdir()?;

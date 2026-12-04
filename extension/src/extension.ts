@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { Backend, type Connection } from './backend';
 import { panelHtml } from './panel';
-import { choiceLabel, defaultTeaching, messageOf, pricedModel } from './protocol';
+import { choiceLabel, defaultTeaching, messageOf, pricedModel, isChineseWorkBuddyModel } from './protocol';
 import type {
   ApprovalRequired, Choice, Config, ContextPackage, Conversation, ConversationList, Done, FileTarget,
   IndexReport, Models, PanelState, PanelTurn, QoderManual, Quiz, Reply, RequestUsage, Reveal, Route, Selection,
@@ -1011,6 +1011,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       if (choice.route !== 'official') return;
     } else if (choice.provider === 'workbuddy') {
       if (!this.state.settings?.config.workbuddy?.enabled || !['cn','global'].includes(choice.route)) return;
+      if (choice.model && !isChineseWorkBuddyModel(choice.model)) return;
     } else if (choice.provider !== 'deepseek' || !isRoute(choice.route)) return;
     if (!['qoder','workbuddy'].includes(choice.provider) && choice.model && choice.model !== pricedModel(this.state.settings?.config, choice)) return;
     this.customChoice = true;
@@ -1019,6 +1020,10 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
 
   private reconcileChoice() {
     const choice = this.state.choice;
+    if (choice.provider === 'workbuddy' && !isChineseWorkBuddyModel(choice.model)) {
+      this.state.choice = { ...choice, model: '' };
+      return;
+    }
     if (!['qoder','workbuddy'].includes(choice.provider) && choice.model !== pricedModel(this.state.settings?.config, choice)) {
       this.state.choice = { ...choice, model: '' };
     }

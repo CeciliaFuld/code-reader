@@ -448,7 +448,8 @@ async function connections(turn) {
         model.value = choiceKey(roleDraft[role]);
         if (!model.value) model.value = '';
         status.textContent = provider.value.startsWith('deepseek:') ? '先在下方读取模型目录、填写对应价格并保存，再保存角色。密钥无需重新填写。' :
-          provider.value.startsWith('api:') ? '模型与价格由下方 API 连接配置；目录查询不等于已验证生成。' : '';
+          provider.value.startsWith('api:') ? '模型与价格由下方 API 连接配置；目录查询不等于已验证生成。' :
+            provider.value.startsWith('workbuddy:') ? '仅显示中国厂商模型；原海外模型选择需重新选择。' : '';
       }
       provider.addEventListener('change', () => { roleProviders[role] = provider.value; roleDraft[role] = null; updateModels(); });
       model.addEventListener('change', () => { roleDraft[role] = entries.find(([key]) => key === model.value)?.[2] ?? null; });
