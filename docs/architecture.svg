@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1230" viewBox="0 0 1600 1230" role="img" aria-labelledby="title desc">
-<title id="title">Code Reader 0.2.5 系统架构</title><desc id="desc">VS Code 侧栏和 Tauri 桌面管理器共用 Rust 后台；项目只读输入，本地 SQLite、Markdown 和凭据管理器分开存储。用户主动提交后才向所选模型服务发送上下文。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1450" viewBox="0 0 1600 1450" role="img" aria-labelledby="title desc">
+<title id="title">Code Reader 0.2.6 系统架构</title><desc id="desc">VS Code 侧栏和 Tauri 桌面管理器共用 Rust 后台；项目只读输入，本地 SQLite、Markdown 和凭据管理器分开存储。用户主动提交后才向所选模型服务发送上下文。</desc>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10Z" fill="#64748b"/></marker></defs>
 <style>text{font-family:'Microsoft YaHei','Noto Sans CJK SC',Arial,sans-serif;fill:#172b4d}.title{font-size:34px;font-weight:700}.subtitle{font-size:18px;fill:#64748b}.heading{font-size:23px;font-weight:700}.body{font-size:19px;fill:#334155}.small{font-size:17px;fill:#475569}.tag{font-size:16px;fill:#0f766e;font-weight:700}.edge{fill:none;stroke:#64748b;stroke-width:2.5;marker-end:url(#arrow)}</style>
-<rect width="1600" height="1230" fill="#f8fafc"/>
+<rect width="1600" height="1450" fill="#f8fafc"/>
 <text x="50" y="59" class="title">Code Reader 代码伴读 · 系统架构</text>
-<text x="50" y="94" class="subtitle">v0.2.5 · Windows x64 · 本地双界面 / 共享核心 / 自选模型</text>
+<text x="50" y="94" class="subtitle">v0.2.6 · Windows x64 · 本地双界面 / 共享核心 / 自选模型</text>
 <rect x="50" y="125" width="720" height="180" rx="15" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
 <text x="76" y="163" class="heading">VS Code 代码伴读侧栏</text>
 <text x="76" y="199" class="body">TypeScript 扩展宿主 + Webview</text>
@@ -88,6 +88,17 @@
 <text x="1212" y="973" class="body">OpenAI Chat Completions</text>
 <text x="1212" y="1003" class="body">OpenAI Responses</text>
 <text x="1212" y="1033" class="body">Anthropic Messages</text>
-<text x="50" y="1150" class="small">同一资料目录共用一个后台 · 全部客户端退出约 30 秒后后台自退</text>
-<text x="50" y="1185" class="small">本地索引不调用 AI；项目框架由用户手动生成，输入有界，不等于全仓库审计。</text>
+<path d="M 1160 755 L 1175 755 L 1175 1125 L 965 1125 L 965 1140" class="edge"/>
+<rect x="50" y="1140" width="300" height="176" rx="15" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="74" y="1179" class="heading">只读模型 / 额度查询</text>
+<text x="74" y="1218" class="small">Qoder SDK 控制请求</text>
+<text x="74" y="1247" class="small">目录与倍率按连接缓存</text>
+<text x="74" y="1276" class="small">不上传代码、不生成回答</text>
+<rect x="410" y="1140" width="1140" height="176" rx="15" fill="#fff7ed" stroke="#fdba74" stroke-width="1.5"/>
+<text x="434" y="1179" class="heading">可选 WorkBuddy · 独立连接组件</text>
+<text x="434" y="1218" class="body">现有 Node.js 20+ 与当前登录 · 国内 / 国际模型、积分与生成</text>
+<text x="434" y="1250" class="body">国内启动签到默认关闭，仅有效活动且未签到时尝试，上游确认后记录</text>
+<text x="434" y="1291" class="small">不启动 DSH 会话 · 不轮换账号 · 国际版不执行国内签到或自动聊天</text>
+<text x="50" y="1365" class="small">同一资料目录共用一个后台 · 全部客户端退出约 30 秒后后台自退</text>
+<text x="50" y="1405" class="small">本地索引不调用 AI；项目框架由用户手动生成，输入有界，不等于全仓库审计。</text>
 </svg>

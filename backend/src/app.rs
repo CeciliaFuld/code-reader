@@ -1109,7 +1109,16 @@ impl App {
             }
             "models" => {
                 let config = self.config.lock().unwrap().clone();
-                let models = providers::list_models(&config).await;
+                let models = if r.params["offline"] == true {
+                    providers::cached_model_catalog(&config, &self.dir)
+                } else {
+                    providers::list_models(
+                        &config,
+                        &self.dir,
+                        r.params.get("refresh").and_then(Value::as_bool) == Some(true),
+                    )
+                    .await
+                };
                 send(tx, &r.id, "result", serde_json::to_value(models)?);
             }
             "settings.get" => {
@@ -1129,7 +1138,7 @@ impl App {
                     tx,
                     &r.id,
                     "result",
-                    json!({"config":config,"keyStatus":keys,"teachingCapabilities":{"quizTypes":true}}),
+                    json!({"config":config,"keyStatus":keys,"teachingCapabilities":{"quizTypes":true},"modelCapabilities":{"catalogRefresh":true,"qoderControl":true,"workbuddy":true}}),
                 );
             }
             "settings.set" => {
@@ -1196,6 +1205,7 @@ impl App {
                     _=connection.cancelled()=>bail!("连接已关闭"),
                     status=providers::test_connection(&config,route)=>status?,
                 };
+                providers::remember_connection_models(&self.dir, &config, &status)?;
                 send(tx, &r.id, "result", serde_json::to_value(status)?);
             }
             "usage" => {
@@ -1248,6 +1258,24 @@ impl App {
                     "result",
                     json!({"qoder":qoder,"qoderError":error,"ledger":ledger}),
                 );
+            }
+            "workbuddy" => {
+                let _gate = self.config_gate.read().await;
+                let config = self.config.lock().unwrap().clone();
+                let operation = r.params["operation"].as_str().unwrap_or("inspect");
+                if !config.workbuddy.enabled && operation == "startup" {
+                    send(
+                        tx,
+                        &r.id,
+                        "result",
+                        json!({"skipped":true,"reason":"WorkBuddy 未启用"}),
+                    );
+                } else {
+                    let region = r.params["region"].as_str().unwrap_or("cn");
+                    let result =
+                        providers::workbuddy_account(&config, &self.dir, operation, region).await?;
+                    send(tx, &r.id, "result", result);
+                }
             }
             "shutdown" => {
                 for running in self
@@ -1412,6 +1440,7 @@ impl App {
                 p.config.daily_limit,
                 p.config.monthly_limit,
             )?;
+            sessions.record_model(id, &p.choice.model)?;
             if let Err(error) = sessions.save(&p.session_id, &root, &session) {
                 sessions
                     .settle(id, Some(0.0), "notSent")
@@ -1530,7 +1559,7 @@ impl App {
         };
         let (amount, ledger_status) = if submitted {
             let amount = usage.as_ref().and_then(|u| {
-                if p.choice.provider == "qoder" {
+                if matches!(p.choice.provider.as_str(), "qoder" | "workbuddy") {
                     u.credits
                 } else {
                     u.cost

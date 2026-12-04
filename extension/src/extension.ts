@@ -683,6 +683,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     }
     const name = choiceLabel(choice, this.state.settings?.config.connections);
     const disclosure = choice.provider === 'qoder' ? '相关代码会通过本机 Qoder CLI 发往 Qoder 服务及所选模型。' :
+      choice.provider === 'workbuddy' ? `相关代码会通过本机连接组件发往 WorkBuddy ${choice.route === 'cn' ? '国内版' : '国际版'}服务及所选模型。` :
       choice.provider === 'api' ? `相关代码会发送给你配置的 API 连接「${name}」。` :
         choice.route === 'relay' ? '相关代码会先发送给你配置的第三方中转服务，再由该服务转发给模型。' :
           '相关代码会发送给你配置的 DeepSeek 官方服务。';
@@ -1008,15 +1009,17 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       if (!this.state.settings?.config.connections?.some(connection => connection.id === choice.route)) return;
     } else if (choice.provider === 'qoder') {
       if (choice.route !== 'official') return;
+    } else if (choice.provider === 'workbuddy') {
+      if (!this.state.settings?.config.workbuddy?.enabled || !['cn','global'].includes(choice.route)) return;
     } else if (choice.provider !== 'deepseek' || !isRoute(choice.route)) return;
-    if (choice.provider !== 'qoder' && choice.model && choice.model !== pricedModel(this.state.settings?.config, choice)) return;
+    if (!['qoder','workbuddy'].includes(choice.provider) && choice.model && choice.model !== pricedModel(this.state.settings?.config, choice)) return;
     this.customChoice = true;
     this.state.choice = { ...choice, model: choice.model.trim() };
   }
 
   private reconcileChoice() {
     const choice = this.state.choice;
-    if (choice.provider !== 'qoder' && choice.model !== pricedModel(this.state.settings?.config, choice)) {
+    if (!['qoder','workbuddy'].includes(choice.provider) && choice.model !== pricedModel(this.state.settings?.config, choice)) {
       this.state.choice = { ...choice, model: '' };
     }
   }
@@ -1083,7 +1086,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         return;
       case 'models':
         this.state.status = '正在更新模型目录…'; this.paint();
-        this.state.models = await this.backend.call<Models>('models');
+        this.state.settings = await this.backend.call<Settings>('settings.get');
+        this.state.models = await this.backend.call<Models>('models', {refresh:true});
         this.reconcileChoice();
         this.state.status = '模型目录已更新。';
         return;

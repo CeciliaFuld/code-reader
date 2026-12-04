@@ -183,6 +183,9 @@ async fn backend_call(
             | "settings.set"
             | "secret.set"
             | "connection.test"
+            | "models"
+            | "usage"
+            | "workbuddy"
             | "opencode.import"
     ) {
         return Err("管理器不支持这项操作".into());
@@ -202,6 +205,24 @@ async fn backend_call(
     session.connection = None;
     session.start_error = Some(reason.clone());
     Err(reason)
+}
+
+#[tauri::command]
+fn runtime_flags(state: State<'_, Desktop>) -> Value {
+    json!({"startupCheck":state.startup_check})
+}
+
+#[tauri::command]
+async fn startup_services(state: State<'_, Desktop>) -> Result<Value, String> {
+    if state.startup_check {
+        return Ok(json!({"skipped":true,"reason":"启动诊断不执行账户动作"}));
+    }
+    backend_call(
+        state,
+        "workbuddy".into(),
+        json!({"operation":"startup","region":"cn"}),
+    )
+    .await
 }
 
 fn ask(window: &WebviewWindow, title: &str, message: String, confirm: &str) -> bool {
@@ -518,6 +539,7 @@ fn report_startup_ready(
     let report = json!({
         "version": env!("CARGO_PKG_VERSION"), "dataDir": data,
         "nativeWindowCreated": true, "frontendExecuted": true,
+        "processId":std::process::id(), "catalogRpcPassed":error.is_none(), "usageRpcPassed":error.is_none(),
         "knowledgePageLoaded": error.is_none(), "backendConnected": error.is_none(),
         "error": error, "paidRequests": 0
     });
@@ -625,8 +647,12 @@ fn main() -> ExitCode {
         }
     };
     tauri::async_runtime::set(runtime.handle().clone());
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+    let builder = tauri::Builder::default();
+    // 隐藏诊断使用独立资料目录，不参与日常窗口的单实例转发或抢焦点。
+    let builder = if startup_check {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let Some(window) = app.get_webview_window("main") else {
                 return;
             };
@@ -657,6 +683,8 @@ fn main() -> ExitCode {
                     .show(|_| {});
             }
         }))
+    };
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             app.manage(desktop);
@@ -707,7 +735,9 @@ fn main() -> ExitCode {
             install_extension,
             project_summary,
             cancel_project_summary,
-            report_startup_ready
+            report_startup_ready,
+            runtime_flags,
+            startup_services
         ])
         .build(tauri::generate_context!());
     let status = match app {

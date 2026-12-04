@@ -17,6 +17,7 @@ impl Sessions {
             CREATE TABLE IF NOT EXISTS ledger (
                 id TEXT PRIMARY KEY, day TEXT NOT NULL, month TEXT NOT NULL, unit TEXT NOT NULL,
                 provider TEXT NOT NULL, route TEXT NOT NULL, amount REAL, estimate REAL, status TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ledger_models (id TEXT PRIMARY KEY, model TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS attempts (
                 id TEXT PRIMARY KEY, root TEXT NOT NULL, session_id TEXT NOT NULL,
                 concepts TEXT NOT NULL, correct INTEGER, created TEXT NOT NULL);")?;
@@ -116,6 +117,14 @@ impl Sessions {
         Ok(())
     }
 
+    pub fn record_model(&self, id: &str, model: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO ledger_models(id,model) VALUES (?1,?2)",
+            params![id, model],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_request(
         &self,
         id: &str,
@@ -167,10 +176,13 @@ impl Sessions {
         let rows = stmt.query_map([&month], |r| Ok(json!({"provider":r.get::<_,String>(0)?,"route":r.get::<_,String>(1)?,
             "unit":r.get::<_,String>(2)?,"spent":r.get::<_,f64>(3)?,"unknownRequests":r.get::<_,u64>(4)?,
             "reserved":r.get::<_,f64>(5)?})))?;
-        Ok(
-            json!({"month":month,"timezone":"UTC","entries":rows.collect::<std::result::Result<Vec<_>,_>>()?,
-            "scope":"仅本应用账本；未知消耗保留预占，非账号总账单"}),
-        )
+        let entries = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut by_model = self.0.prepare("SELECT l.provider,l.route,l.unit,COALESCE(m.model,'历史记录未标注模型'),COALESCE(SUM(l.amount),0),SUM(CASE WHEN l.amount IS NULL THEN 1 ELSE 0 END)
+            FROM ledger l LEFT JOIN ledger_models m ON m.id=l.id WHERE l.month=?1 GROUP BY l.provider,l.route,l.unit,m.model")?;
+        let model_rows = by_model.query_map([&month], |row| Ok(json!({"provider":row.get::<_,String>(0)?,"route":row.get::<_,String>(1)?,"unit":row.get::<_,String>(2)?,"model":row.get::<_,String>(3)?,"spent":row.get::<_,f64>(4)?,"unknownRequests":row.get::<_,u64>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        Ok(json!({"month":month,"timezone":"UTC","entries":entries,
+            "byModel":model_rows,
+            "scope":"仅本应用账本；未知消耗保留预占，非账号总账单"}))
     }
 
     pub fn progress(&self, root: &str) -> Result<Value> {
@@ -188,6 +200,30 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_ledger_separates_settled_and_unknown_without_relabelling_old_rows() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Sessions::open(temp.path())?;
+        db.reserve("first", "qoder", "official", "credits", None, None, None)?;
+        db.record_model("first", "Kimi-K3.1-Pro")?;
+        db.settle("first", Some(0.37), "settled")?;
+        db.reserve("second", "qoder", "official", "credits", None, None, None)?;
+        db.record_model("second", "Qwen4-Max")?;
+        db.settle("second", None, "unknown")?;
+        db.reserve("legacy", "qoder", "official", "credits", None, None, None)?;
+        db.settle("legacy", Some(0.12), "settled")?;
+        let usage = db.usage()?;
+        let rows = usage["byModel"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .iter()
+            .any(|row| row["model"] == "Kimi-K3.1-Pro" && row["spent"] == 0.37));
+        assert!(rows
+            .iter()
+            .any(|row| row["model"] == "Qwen4-Max" && row["unknownRequests"] == 1));
+        assert!(rows.iter().any(|row| row["model"] == "历史记录未标注模型"));
+        Ok(())
+    }
     #[test]
     fn restart_preserves_unknown_cost_and_hides_quiz_answers() -> Result<()> {
         let dir = tempfile::tempdir()?;

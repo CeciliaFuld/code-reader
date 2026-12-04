@@ -22,5 +22,8 @@ bootstrap.json
 settings.json
 service.json
 manager-startup-check.json
+model-catalog.json
+workbuddy-usage.json
+workbuddy-checkin.json
 desktop/resources/*.exe
 desktop/resources/*.vsix

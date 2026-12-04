@@ -10,6 +10,10 @@
 
 Microsoft Edge WebView2、Visual Studio Code、Node.js、Qoder CLI 和远程模型服务不随本便携包分发；安装、账户和使用条款分别由其提供方决定。
 
+## WorkBuddy 组件
+
+`vendor/workbuddy/workbuddy-core.mjs` 是从 MIT 项目 [dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy) 5.31.3 独立上游模块生成的固定快照，仅保留 Node 内置依赖。原许可见该目录的 `LICENSE`，也收入本包 `THIRD_PARTY_LICENSES.txt`。不包含其 DSH 宿主、模型代理或账号池自动切换。WorkBuddy 客户端及账户不随包分发。
+
 ## 图片
 
 `desktop/web/assets/cover.png` 与 `desktop/icons/` 下的封面、像素角色及其图标是为本项目提供的视觉素材，**不纳入代码 MIT 许可**。这些素材不表示本项目持有原角色或品牌的独占权；另行转载、修改或商业使用应核对原始素材授权。`docs/architecture.svg`、PNG 和 Mermaid 是本项目生成的技术图，随项目代码采用 MIT 许可。

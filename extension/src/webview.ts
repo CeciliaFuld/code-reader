@@ -71,25 +71,30 @@ function remember<T>(map: Map<string, T>, key: string, value: T, cap: number) {
 }
 
 function channelOf(choice: Choice) {
-  return choice.provider === 'api' ? `api:${choice.route}` : choice.provider === 'qoder' ? 'qoder' : choice.route;
+  return choice.provider === 'api' ? `api:${choice.route}` : choice.provider === 'workbuddy' ? `workbuddy:${choice.route}` : choice.provider === 'qoder' ? 'qoder' : choice.route;
 }
 
 function channelChoice(channel: string, selected: string): Choice {
   if (channel.startsWith('api:')) return { provider: 'api', route: channel.slice(4), model: selected };
+  if (channel.startsWith('workbuddy:')) return {provider:'workbuddy',route:channel.endsWith(':global')?'global':'cn',model:selected};
   return { provider: channel === 'qoder' ? 'qoder' : 'deepseek', route: channel === 'relay' ? 'relay' : 'official', model: selected };
 }
 
 function modelOptions(channel: string, selected: string, view: PanelState, pickDefault = false) {
   const qoder = channel === 'qoder';
+  const workbuddy = channel.startsWith('workbuddy:');
   const configured = qoder ? view.settings?.config.qoderModel || 'Efficient' :
     pricedModel(view.settings?.config, channelChoice(channel, selected));
-  const available = qoder ?
+  const available = workbuddy ? [...new Set([selected, ...(view.models?.workbuddy?.[channel.slice(10)] ?? []).map(item => item.id)].filter(Boolean))] : qoder ?
     [...new Set([selected, configured, ...(view.models?.qoder || [])].filter(Boolean))] :
     pricedModels(view.settings?.config, channelChoice(channel, selected));
   const fallback = pickDefault || qoder ? configured : '';
   const value = available.includes(selected) ? selected : fallback;
   if (changed('models', [channel, value, available])) {
-    model.replaceChildren(...available.map(name => new Option(name, name)));
+    model.replaceChildren(...available.map(name => {
+      const detail = qoder ? view.models?.qoderDetails?.find(item => item.id === name || item.name === name) : workbuddy ? view.models?.workbuddy?.[channel.slice(10)]?.find(item => item.id === name) : undefined;
+      return new Option(detail ? detail.name + (detail.creditMultiplier == null ? '' : ' · x' + detail.creditMultiplier + ' 参考倍率') : name, name);
+    }));
     if (!value) model.prepend(new Option(available.length ? '请选择模型' : '请先设置模型和价格', ''));
     model.value = value;
   }
@@ -182,13 +187,14 @@ function paintComposer(view: PanelState, switched: boolean) {
   const channel = channelOf(view.choice);
   const services = [
     ['qoder', 'Qoder CLI'], ['official', 'DeepSeek 官方'], ['relay', 'DeepSeek 中转'],
+    ...(view.settings?.config.workbuddy?.enabled ? [['workbuddy:cn','WorkBuddy 国内版'],['workbuddy:global','WorkBuddy 国际版']] : []),
     ...(view.settings?.config.connections || []).map(item => [`api:${item.id}`, item.name]),
   ];
   if (changed('services', services)) provider.replaceChildren(...services.map(([value, name]) => new Option(name, value)));
   provider.value = channel;
   modelOptions(channel, view.choice.model, view);
   text('selected-model', [choiceLabel(view.choice, view.settings?.config.connections), view.choice.model].filter(Boolean).join(' · '));
-  actionButton('models').hidden = channel !== 'qoder';
+  actionButton('models').hidden = false;
   const pricingMessage = channel === 'qoder' || view.choice.model ? '' :
     channel.startsWith('api:') ? '请在管理器的 AI 连接中设置模型和输入、输出单价。' :
       '请在侧栏设置中填写模型和输入、输出单价。';
@@ -290,13 +296,14 @@ function usageLabel(usage: RequestUsage | null | undefined, provider: Choice['pr
     ? [usage.cost.toLocaleString('zh-CN', { maximumSignificantDigits: 8 }), usage.currency].join(' ')
     : '未提供';
   const tokens = (value: number | null | undefined) => value == null ? '未提供' : count(value) + ' tokens';
-  const actual = provider === 'qoder' ? '实际 credits ' + count(usage?.credits) : '实际费用 ' + cost;
+  const actual = provider === 'qoder' || provider === 'workbuddy' ? '实际 credits ' + count(usage?.credits) : '实际费用 ' + cost;
   return [
     actual,
     '输入 ' + tokens(usage?.inputTokens),
     '输出 ' + tokens(usage?.outputTokens),
     '缓存命中 ' + tokens(usage?.cacheHitTokens),
     '缓存未命中 ' + tokens(usage?.cacheMissTokens),
+    ...Object.entries(usage?.modelUsage ?? {}).map(([model, part]) => `上游模型 ${model}：${count(part.credits)} credits`),
   ].join(' · ');
 }
 
@@ -416,8 +423,10 @@ function paintUsage(view: PanelState) {
     return;
   }
   const qoder = usage.qoder;
-  const info = qoder ? [qoder.plan, `套餐 ${qoder.planUsed ?? '未知'} / ${qoder.planTotal ?? '未知'}`,
-    `叠加包 ${qoder.addOnUsed ?? '未知'} / ${qoder.addOnTotal ?? '未知'}`,
+  const remaining = (value: number | null | undefined, total: number | null, used: number | null) => value ?? (total != null && used != null ? Math.max(0, total - used) : '未知');
+  const info = qoder ? [qoder.plan, `套餐剩余 ${remaining(qoder.planRemaining, qoder.planTotal, qoder.planUsed)}`,
+    `叠加包剩余 ${remaining(qoder.addOnRemaining, qoder.addOnTotal, qoder.addOnUsed)}`,
+    qoder.orgRemaining == null ? '' : `企业包剩余 ${qoder.orgRemaining}`,
     `${qoder.source === 'manual' ? '手动记录' : 'CLI 读数'} ${localTime(qoder.timestamp)}`].filter(Boolean).join(' · ') : '暂无额度读数。';
   text('qoder-usage', [info, usage.qoderError].filter(Boolean).join(' '));
   const ledger = usage.ledger;
@@ -436,7 +445,7 @@ function paintUsage(view: PanelState) {
   const rows = table.createTBody();
   for (const entry of ledger.entries) {
     const label = entry.provider === 'api' ? view.settings?.config.connections?.find(item => item.id === entry.route)?.name || entry.route :
-      entry.provider === 'qoder' ? 'Qoder CLI' : entry.route === 'relay' ? 'DeepSeek 中转' : 'DeepSeek 官方';
+      entry.provider === 'qoder' ? 'Qoder CLI' : entry.provider === 'workbuddy' ? (entry.route === 'cn' ? 'WorkBuddy 国内版' : 'WorkBuddy 国际版') : entry.route === 'relay' ? 'DeepSeek 中转' : 'DeepSeek 官方';
     const row = rows.insertRow();
     for (const value of [label, `${entry.spent} ${entry.unit}`, `${entry.reserved} ${entry.unit}`, String(entry.unknownRequests)]) {
       row.insertCell().textContent = value;
@@ -444,7 +453,16 @@ function paintUsage(view: PanelState) {
   }
   const target = element('usage-ledger');
   if (ledger.entries.length) {
-    target.replaceChildren(caption, table);
+    const detail = document.createElement('table');
+    const title = document.createElement('p');title.className='muted';title.textContent='按本次选择的模型统计实际结算；Auto 的上游分项见对应轮次，缺失费用不按 0 计。';
+    const headings = detail.createTHead().insertRow();
+    for (const name of ['通道与模型','已知结算','费用未知次数']) { const cell=document.createElement('th');cell.textContent=name;headings.append(cell); }
+    const body=detail.createTBody();
+    for (const entry of ledger.byModel ?? []) {
+      const channel=entry.provider==='qoder'?'Qoder CLI':entry.provider==='workbuddy'?(entry.route==='cn'?'WorkBuddy 国内版':'WorkBuddy 国际版'):entry.provider==='api'?(view.settings?.config.connections?.find(item=>item.id===entry.route)?.name??entry.route):(entry.route==='relay'?'DeepSeek 中转':'DeepSeek 官方');
+      const row=body.insertRow();for(const value of [channel+' · '+entry.model,entry.spent+' '+entry.unit,String(entry.unknownRequests)]) row.insertCell().textContent=value;
+    }
+    target.replaceChildren(caption, table, ...((ledger.byModel?.length??0)>0?[title,detail]:[]));
   } else {
     caption.textContent += ' · 暂无记录';
     target.replaceChildren(caption);

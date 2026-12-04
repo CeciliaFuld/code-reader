@@ -7,11 +7,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manager = (Resolve-Path -LiteralPath $ManagerExe).Path
 $backend = (Resolve-Path -LiteralPath $BackendExe).Path
+$managerVersion = (Get-Item -LiteralPath $manager).VersionInfo.FileVersion
+if(-not $managerVersion -or [version]$managerVersion -lt [version]'0.2.6') {
+    throw '独立隐藏诊断需要 0.2.6 或更新的管理器，旧版本可能转发到已有窗口。'
+}
 if(-not [IO.Path]::IsPathFullyQualified($DataDir)) { throw '启动检查的资料目录需要绝对路径。' }
 $data = [IO.Path]::GetFullPath($DataDir)
-if(Get-Process -Name 'code-reader-manager' -ErrorAction SilentlyContinue) {
-    throw '请先关闭已打开的管理器，避免把单实例转发误判为启动成功。'
-}
 $logs = Join-Path $root '.tools/manager-tests'
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
 $id = [Guid]::NewGuid().ToString('N')
@@ -38,6 +39,9 @@ if(-not (Test-Path -LiteralPath $resultPath) -or (Get-Item -LiteralPath $resultP
 $result = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8 | ConvertFrom-Json
 if(-not $result.nativeWindowCreated -or -not $result.frontendExecuted -or -not $result.knowledgePageLoaded -or -not $result.backendConnected -or $result.error) {
     throw '原生窗口、前端执行或后台连接未全部通过。'
+}
+if($result.processId -ne $process.Id -or -not $result.catalogRpcPassed -or -not $result.usageRpcPassed) {
+    throw '完成记录不是本次独立进程，或模型目录/额度原生 RPC 未通过。'
 }
 $record = [ordered]@{ManagerExe=$manager;BackendExe=$backend;ExitCode=$process.ExitCode;StartedUtc=$started.ToString('o');Result=$result}
 $version = (Get-Content -LiteralPath (Join-Path $root 'desktop/tauri.conf.json') -Raw | ConvertFrom-Json).version

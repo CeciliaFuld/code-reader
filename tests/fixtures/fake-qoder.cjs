@@ -6,6 +6,20 @@ if (args.includes('--help')) {
   process.exit(0);
 }
 if (args.includes('--list-models')) { console.log('MODEL\nEfficient\nDeepSeek-Flash'); process.exit(0); }
+if (args.includes('--sdk')) {
+  const lines = require('node:readline').createInterface({input:process.stdin});
+  lines.on('line', line => {
+    const packet = JSON.parse(line);
+    const type = packet.request.type;
+    const response = type === 'daemon.initialize' ? {daemon_protocol_version:2} : type === 'daemon.get_models' ? {models:[
+      {value:'efficient',displayName:'Efficient',isEnabled:true,priceFactor:0.1},
+      {value:'dfmodel',displayName:'DeepSeek-Flash',isEnabled:true,priceFactor:0.1},
+      {value:'qmodel_latest',displayName:'Qwen4-Max',isEnabled:true,priceFactor:0.4},
+      {value:'kmodel_latest',displayName:'Kimi-K3.1-Pro',isEnabled:true,priceFactor:1}
+    ]} : {usage:{userType:'test',userQuota:{total:100,used:9,remaining:91,unit:'credits'}}};
+    process.stdout.write(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:packet.request_id,response}})+'\n');
+  });
+} else {
 let prompt = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => prompt += chunk);
@@ -28,3 +42,4 @@ process.stdin.on('end', async () => {
   }
   emit({type:'result',subtype:'success',result:body,total_credits:0.012,duration_ms:180});
 });
+}

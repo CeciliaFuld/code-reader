@@ -2,9 +2,9 @@
 
 把本地项目变成可以持续追问、回看和检验理解的阅读材料。Code Reader 由 **VS Code 伴读侧栏、Windows 桌面管理器和共享 Rust 后台**组成：先建立代码索引，再围绕选区或完整函数解释、追问、出题和反馈。
 
-**当前版本：0.2.5，Windows x64 预览版。** 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
+**当前版本：0.2.6，Windows x64 预览版。** 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
 
-[下载 Windows 便携包](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.5) · [完整配置说明](docs/configuration.md) · [人工验收流程](docs/manual-test.md) · [架构说明](docs/architecture.md) · [版本记录](CHANGELOG.md)
+[下载 Windows 便携包](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.6) · [完整配置说明](docs/configuration.md) · [人工验收流程](docs/manual-test.md) · [架构说明](docs/architecture.md) · [版本记录](CHANGELOG.md)
 
 ![Code Reader 架构图](docs/architecture.png)
 
@@ -15,6 +15,7 @@
 - **项目框架与日常伴读分开选模型**：项目规划可选择能力较强的模型，日常解释和反馈可选择更经济的模型；以服务商实际提供的模型 ID 为准。
 - **教学可以自己调**：语法讲解深度，以及“语法与应用题”“代码逻辑题”分别开关。两类题都开时，同组各出一道短题；都关时只解释。逻辑题围绕条件、循环、状态、数据流和边界。
 - **连接方式灵活**：Qoder CLI、DeepSeek 官方/中转，以及 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 协议；可导入 OpenCode 的连接配置。
+- **可选 WorkBuddy 接入**：使用现有 Node.js 与当前登录读取国内/国际模型、倍率和积分；国内签到可设为打开管理器时检查并尝试领取，不切换账号池。首次需按[WorkBuddy 配置](docs/configuration.md#workbuddy可选)启用。
 - **本地保存学习记录**：SQLite、FTS5、项目索引和 Markdown 框架文件保存在资料目录；API 密钥单独保存在 Windows 凭据管理器。
 - **按需运行**：两个界面共用后台；全部客户端退出约 30 秒后，后台自动退出。读取学习项目，不自动修改或执行其中的业务代码。
 
@@ -30,7 +31,7 @@
 
 ### 2. 解压并安装侧栏
 
-1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.5.zip`，解压到自己可读写的固定目录。
+1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.6.zip`，解压到自己可读写的固定目录。
 2. 保留 `code-reader-manager.exe`、`code-reader-backend.exe` 和 `code-reader.vsix` 在同一目录，运行管理器。
 3. 进入 **安装与环境**，核对 VS Code 路径、此包的 VSIX 和日常使用的 VS Code 配置文件，点击 **确认安装**。也可在 VS Code 扩展菜单中选择 **从 VSIX 安装…**。
 4. 默认资料目录是 `%LOCALAPPDATA%/CodeReader/data`。管理器与侧栏必须使用同一资料目录；自定义位置和故障处理见[配置说明](docs/configuration.md#资料目录与两端连接)。
@@ -50,7 +51,9 @@
 | DeepSeek 中转 | 中转商提供的 HTTPS Base URL、模型 ID、单价、该站密钥 | 代码与认证会发送给该中转服务；它的模型命名、价格和账单可能不同 |
 | 自定义 API | 协议、HTTPS Base URL、模型、价格和密钥 | 服务必须兼容所选协议；并非所有站点都支持模型列表接口 |
 
-DeepSeek 表单中的 **保存模型与价格** 也会保存服务地址；**保存密钥** 是另一个操作。不要只填地址或只保存密钥。之后在上方分别选择 **项目规划与知识框架**、**日常伴读与追问**，点击 **保存角色**。读取目录不等于已完成角色绑定。
+在 **任务与模型分工** 中分别选择 **AI 通道** 和 **模型**。即使尚未配置模型，DeepSeek 官方/中转通道也会显示配置提示。可在对应连接点击 **读取模型目录并添加待定价项**；补齐价格后，点击 **保存地址、模型与价格**。**保存密钥** 是另一个操作，不必反复填写已存密钥。最后选择项目/日常角色并点击 **保存角色**；读取目录不会代替角色保存。
+
+进入连接页会自动读取 Qoder 目录；**刷新可用模型目录** 会跳过旧缓存，读取服务实际提供的新型号及倍率。连接页和侧栏费用页都能刷新 Qoder 套餐、叠加包的剩余积分。模型倍率只是参考，实际 credits 在生成完成后按上游回报记录，缺失时保留为未知。
 
 密钥在密码框输入并保存，不要写进项目、截图或 issue。测试模型列表会用密钥向所配置的 HTTPS 服务发送认证请求，不上传项目代码、不生成回答；点击讲解或项目规划后，相关代码上下文才会发送给所选服务。详见[逐步配置](docs/configuration.md)。
 
@@ -79,10 +82,12 @@ DeepSeek 表单中的 **保存模型与价格** 也会保存服务地址；**保
 
 ## 费用、隐私与当前边界
 
-- 模型服务费用由用户自行承担。API 需填写模型输入、输出价格后才允许生成；空白价格不会按免费处理。报价是估算，最终以服务商账单为准。Qoder 的额度保留手填和本地账本，未实现可靠的自动剩余额度同步。
+- 模型服务费用由用户自行承担。API 需填写模型输入、输出价格后才允许生成；空白价格不会按免费处理。报价是估算，最终以服务商账单为准。本地账本只记录本应用，账户总余额以实时查询或服务商账单为准。
+- Qoder 使用支持 SDK daemon v2 的现有 CLI（本次验证 1.1.101），通过不启动模型任务的控制请求读取额度。账户额度、本应用按所选模型的结算、上游返回的模型分项、参考倍率分别显示，不能相互代替；旧账本不会补猜模型。
 - 本地保存不等于离线推理：解释、反馈、规划会发送必要代码和上下文。只向有权使用的服务发送有权分享的项目。OpenCode 只导入连接配置，不运行 OpenCode，也不会把教学文件安装为宿主全局指令。
-- 预览版尚未完成全新 Windows 机器的完整安装验收；v0.2.5 的单元测试、模拟模型集成和前端 DOM 检查已覆盖本次交互变化。新构建的原生管理器仍需按[人工流程](docs/manual-test.md)验收；真实模型质量、首字延迟、缓存命中和账单准确度不作保证。
+- v0.2.6 已通过单元检查、模拟模型集成、AI 连接表单 DOM 验收，以及真实 EXE 的隐藏启动和目录/额度 RPC 检查；新后台也已实际读取 Qoder 模型与余额。全新 Windows 机器安装、可见界面完整操作、真实生成质量/延迟/计费仍需按[人工流程](docs/manual-test.md)验收。
 - 不含 OCR、代码运行沙箱、自动业务代码修改、自动环境下载、远程 SSH/WSL 或 macOS/Linux 支持。AI 讲解和评分可能有误，应回到源码核对。
+- WorkBuddy 组件来自 MIT 项目 `dsh-connect-workbuddy` 5.31.3 的独立上游模块，不启动 DSH 会话或调用 DeepSeek 模型。它使用客户端接口，可能随上游调整；本次未检出可用登录，真实 WorkBuddy 生成和签到到账尚未验证，不保证开启软件就能获得积分。
 
 ## 从源码构建
 
@@ -95,7 +100,7 @@ npm --prefix extension ci
 npm --prefix extension run package
 ./scripts/desktop-build.ps1 -Task stage `
   -BackendExe ./target/release/code-reader-backend.exe `
-  -Vsix ./extension/code-reader-win32-x64-0.2.5.vsix
+  -Vsix ./extension/code-reader-win32-x64-0.2.6.vsix
 ```
 
 原生管理器输出在 `desktop/target/release/`，便携包输出在 `artifacts/`。源码、工具链版本和平台会影响二进制哈希；本次发布资产的校验值见 Release 附件。

@@ -38,16 +38,24 @@ flowchart TB
   CORE <--> FILES
   KEYS --> ROUTER
 
-  subgraph EXTERNAL[主动提交后 · 所选外部模型服务]
+  subgraph EXTERNAL[外部连接 · 生成仅在主动提交后]
     CLI[隔离 Qoder CLI\n现有登录 / 可选 Node.js\n工具、MCP、hooks 与重试关闭]
     QODER[Qoder 服务与所选模型]
     DEEPSEEK[HTTPS · DeepSeek 官方 / 中转\n按各自地址与凭据认证]
     API[HTTPS · 自定义 API\nChat Completions / Responses / Messages]
+    WB[可选 WorkBuddy 独立连接\nNode.js 20+ / 官方当前登录\n国内 / 国际模型、积分与生成]
     CLI --> QODER
   end
   ROUTER --> CLI
   ROUTER --> DEEPSEEK
   ROUTER --> API
+  ROUTER --> WB
+  ACCOUNT[只读模型目录与额度\nQoder SDK 控制请求 / WorkBuddy 账户查询\n不生成、不上传项目代码]
+  CORE --> ACCOUNT
+  ACCOUNT --> CLI
+  ACCOUNT --> WB
+  CHECKIN[国内启动签到 · 默认关闭\n活动有效且未签到才尝试\n服务端确认后记录，国际版不执行]
+  MANAGER --> CHECKIN --> WB
 
   NOTE[同一资料目录共用一个后台；客户端全部离开约 30 秒后退出。\n本地索引不调用 AI；项目框架输入有界，不等于全仓库审计。]
   CORE --- NOTE

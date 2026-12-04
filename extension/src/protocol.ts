@@ -1,7 +1,9 @@
 export type Route = 'official' | 'relay';
 export type Choice =
   | { provider: 'qoder' | 'deepseek'; route: Route; model: string }
-  | { provider: 'api'; route: string; model: string };
+  | { provider: 'api'; route: string; model: string }
+  | { provider: 'workbuddy'; route: 'cn' | 'global'; model: string };
+// WorkBuddy 国内与国际分别使用各自的登录和积分。
 
 export interface Selection {
   root: string;
@@ -55,6 +57,7 @@ export interface RequestUsage {
   cacheHitTokens?: number | null;
   cacheMissTokens?: number | null;
   credits?: number | null;
+  modelUsage?: Record<string, { credits?: number | null; originalCredits?: number | null; inputTokens?: number | null; outputTokens?: number | null }>;
   cost?: number | null;
   currency?: string | null;
   known?: boolean;
@@ -150,6 +153,7 @@ export interface Config {
   maxOutputTokens: number;
   connections?: ApiConnection[];
   roleBindings?: { project: Choice | null; daily: Choice | null };
+  workbuddy?: {enabled:boolean;autoCheckin:boolean;dshDataDir:string};
 }
 export function pricedModels(config: Config | undefined, choice: Pick<Choice, 'provider' | 'route'>): string[] {
   const route = choice.provider === 'api' ? config?.connections?.find(item => item.id === choice.route) :
@@ -169,6 +173,8 @@ export function pricedModel(config: Config | undefined, choice: Pick<Choice, 'pr
 export interface Settings { config: Config; keyStatus: Record<string, boolean>; teachingCapabilities?: { quizTypes: boolean } }
 export interface Models {
   qoder: string[];
+  qoderDetails?: Array<{id:string;name:string;creditMultiplier:number|null;isFree:boolean|null}>;
+  workbuddy?: Record<string, Array<{id:string;name:string;creditMultiplier:number|null}>>;
   official: string[];
   relay: string[];
   warnings: string[];
@@ -182,12 +188,13 @@ export interface QoderManual {
   addOnTotal: number | null;
 }
 export interface Usage {
-  qoder: (QoderManual & { source: string; timestamp: string }) | null;
+  qoder: (QoderManual & { source: string; timestamp: string; planRemaining?: number | null; addOnRemaining?: number | null; orgRemaining?: number | null }) | null;
   qoderError?: string;
   ledger: {
     month: string;
     timezone: string;
     entries: Array<{ provider: string; route: string; unit: string; spent: number; unknownRequests: number; reserved: number }>;
+    byModel?: Array<{provider:string;route:string;model:string;unit:string;spent:number;unknownRequests:number}>;
     scope: string;
   };
 }
@@ -256,6 +263,7 @@ export function messageOf(error: unknown): string {
 
 export function choiceLabel(choice: Choice, connections?: ApiConnection[]): string {
   if (choice.provider === 'qoder') return 'Qoder CLI';
+  if (choice.provider === 'workbuddy') return choice.route === 'cn' ? 'WorkBuddy 国内版' : 'WorkBuddy 国际版';
   if (choice.provider === 'api') return connections?.find(connection => connection.id === choice.route)?.name || choice.route;
   return choice.route === 'relay' ? 'DeepSeek 中转' : 'DeepSeek 官方';
 }

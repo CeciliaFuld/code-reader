@@ -1,4 +1,4 @@
-import { bindingOptions, choiceKey, updateQoderDefaults } from './model-bindings.js';
+import { bindingOptions, choiceKey, providerKey, providerOptions, updateQoderDefaults } from './model-bindings.js';
 
 const { invoke, Channel } = window.__TAURI__.core;
 const page = document.getElementById('page');
@@ -7,6 +7,7 @@ const nav = Array.from(document.querySelectorAll('nav button'));
 const pageSize = 20;
 let generation = 0;
 let projectFilter = '';
+let startupCheck = false;
 
 function node(tag, attrs, ...children) {
   const element = document.createElement(tag);
@@ -389,14 +390,37 @@ const protocolNames = {
 };
 
 async function connections(turn) {
-  const { config, keyStatus = {} } = await rpc('settings.get');
+  const { config, keyStatus = {}, modelCapabilities } = await rpc('settings.get');
   if (turn !== generation) return;
+  if (!modelCapabilities?.catalogRefresh) {
+    page.replaceChildren(heading('需要重启后台', '检测到旧后台。请关闭管理器与使用伴读的 VS Code 窗口，等待约 30 秒，再从新版入口打开；已有资料与密钥会保留。'));
+    return;
+  }
   let editing = '';
   let draft = structuredClone(config);
   draft.connections ??= [];
   draft.roleBindings ??= { project: null, daily: null };
+  draft.workbuddy ??= {enabled:false,autoCheckin:false,dshDataDir:''};
   let modelCatalog = { qoder: [] };
+  const roleDraft = { ...draft.roleBindings };
+  const roleProviders = Object.fromEntries(Object.entries(roleDraft).map(([role, choice]) => [role, providerKey(choice)]));
+  let roleSection;
   const body = node('div', { class: 'stack' });
+  const quota = node('div', { class: 'stack' });
+  async function loadQuota(refresh = false) {
+    const result = await rpc('usage', { refresh });
+    if (turn !== generation) return;
+    const reading = result.qoder;
+    const remaining = (value, total, used) => value ?? (typeof total === 'number' && typeof used === 'number' ? Math.max(0, total - used) : '未知');
+    quota.replaceChildren(
+      reading ? muted(`套餐剩余 ${remaining(reading.planRemaining, reading.planTotal, reading.planUsed)} · 叠加包剩余 ${remaining(reading.addOnRemaining, reading.addOnTotal, reading.addOnUsed)} credits${reading.orgRemaining == null ? '' : ' · 企业包剩余 ' + reading.orgRemaining}`) : muted('还没有账户额度读数。'),
+      reading ? muted((reading.source === 'manual' ? '手动记录' : 'Qoder 账户读数') + ' · ' + (reading.timestamp ?? '')) : null,
+      result.qoderError ? muted(result.qoderError) : null,
+      button('刷新 Qoder 剩余积分', () => loadQuota(true)),
+      muted('查询不启动模型任务。参考倍率来自实时目录，不等于每次请求固定扣分；实际消耗在完成后读取。'));
+    const rows = (result.ledger?.byModel ?? []).filter(item => item.provider === 'qoder');
+    if (rows.length) quota.append(muted('本应用按所选模型的实际结算：' + rows.map(item => item.model + ' ' + item.spent + ' credits（未知 ' + item.unknownRequests + ' 次）').join('；')));
+  }
 
   function options() {
     return bindingOptions(draft, modelCatalog);
@@ -410,6 +434,39 @@ async function connections(turn) {
     draft = latest;
     Object.assign(keyStatus, latestKeys);
     message('AI 连接设置已保存。');
+  }
+  function renderRoles() {
+    const entries = options();
+    const controls = [['project', '项目规划与知识框架'], ['daily', '日常伴读与追问']].map(([role, title]) => {
+      const provider = select([['', '请选择 AI 通道'], ...providerOptions(draft)], roleProviders[role] ?? '');
+      const model = select([], '');
+      const status = muted('');
+      function updateModels() {
+        const available = entries.filter(([, , choice]) => providerKey(choice) === provider.value);
+        model.replaceChildren(node('option', { value: '' }, available.length ? '请选择模型' : '先读取目录或添加模型'));
+        for (const [key, label] of available) model.append(node('option', { value: key }, label));
+        model.value = choiceKey(roleDraft[role]);
+        if (!model.value) model.value = '';
+        status.textContent = provider.value.startsWith('deepseek:') ? '先在下方读取模型目录、填写对应价格并保存，再保存角色。密钥无需重新填写。' :
+          provider.value.startsWith('api:') ? '模型与价格由下方 API 连接配置；目录查询不等于已验证生成。' : '';
+      }
+      provider.addEventListener('change', () => { roleProviders[role] = provider.value; roleDraft[role] = null; updateModels(); });
+      model.addEventListener('change', () => { roleDraft[role] = entries.find(([key]) => key === model.value)?.[2] ?? null; });
+      updateModels();
+      return node('div', { class: 'stack' }, node('h3', {}, title), field('AI 通道', provider), field('模型', model), status);
+    });
+    roleSection.replaceChildren(node('h2', {}, '任务与模型分工'),
+      muted('项目规划可选更强的模型，日常伴读可选更经济的模型。分别选择通道和模型；日常点击即提交，项目规划单独确认。'),
+      node('div', { class: 'field-grid' }, controls),
+      button('刷新可用模型目录', async () => { await loadModels(true); }),
+      button('保存角色', async () => {
+        await saveConfig(latest => { latest.roleBindings = { ...roleDraft }; });
+      }, { primary: true }),
+      modelCatalog.warnings?.length ? node('details', {}, node('summary', {}, '模型目录提示'), muted(modelCatalog.warnings.join('；'))) : null);
+  }
+  async function loadModels(refresh = false) {
+    modelCatalog = await rpc('models', { refresh });
+    if (turn === generation) renderRoles();
   }
   function keyEditor(route) {
     const credential = input('', { type: 'password', autocomplete: 'new-password', placeholder: keyStatus?.[route] ? '已保存，可替换' : '输入密钥' });
@@ -434,6 +491,10 @@ async function connections(turn) {
         tested.textContent = '';
         const test = await rpc('connection.test', { route });
         tested.textContent = test.models?.length ? '可用模型：' + test.models.slice(0, 12).join('、') : '已连接，服务暂未返回模型。';
+        if (route === 'official' || route === 'relay') {
+          modelCatalog[route] = test.models ?? [];
+          renderRoles();
+        }
       })),
       tested);
   }
@@ -520,7 +581,13 @@ async function connections(turn) {
       node('h3', {}, route === 'official' ? 'DeepSeek 官方 · 一份密钥，多个模型' : 'DeepSeek 中转'),
       row(field('服务地址', base), field('币种', currency)),
       field('默认模型 ID', defaultModel), prices,
-      actions(button('添加模型', () => addModel()), route === 'official' && button('添加官方 Pro / Flash 参考配置', () => {
+      actions(button('添加模型', () => addModel()), button('读取模型目录并添加待定价项', async () => {
+        const test = await rpc('connection.test', { route });
+        modelCatalog[route] = test.models ?? [];
+        for (const model of test.models ?? []) if (!rows.some(entry => entry.model.value.trim() === model)) addModel(model);
+        renderRoles();
+        message('已添加服务返回的模型；请填写价格并点击“保存地址、模型与价格”。');
+      }), route === 'official' && button('添加官方 Pro / Flash 参考配置', () => {
         for (const [model, inputRate, outputRate] of [['deepseek-v4-pro', 1.32, 3.96], ['deepseek-flash', 0.30, 1.20]]) {
           if (!rows.some(entry => entry.model.value.trim() === model)) addModel(model, { inputPerMillion: inputRate, outputPerMillion: outputRate });
         }
@@ -528,7 +595,7 @@ async function connections(turn) {
         if (!defaultModel.value) defaultModel.value = 'deepseek-flash';
       })),
       route === 'official' && muted('参考配置核对于2026-12-02，采用官方高峰、输入未命中缓存的美元单价作保守估算，可自行修改。实际费用受时段、缓存等影响，以官方账单为准。不会自动查询账户或产生模型调用。'),
-      button('保存模型与价格', async () => {
+      button('保存地址、模型与价格', async () => {
         const records = rows.map(entry => [entry.model.value.trim(), { inputPerMillion: entry.input.value === '' ? null : Number(entry.input.value), outputPerMillion: entry.output.value === '' ? null : Number(entry.output.value) }]).filter(([model]) => model);
         if (new Set(records.map(([model]) => model)).size !== records.length) throw new Error('同一连接内的模型 ID 不能重复。');
         const modelPrices = Object.fromEntries(records);
@@ -542,33 +609,46 @@ async function connections(turn) {
       muted('保存模型后，在上方分别绑定项目规划模型和日常模型。空白价格不会当免费，生成前会被拦截。'),
       keyEditor(route));
   }
+  function workbuddyEditor() {
+    const enabled = node('input', {type:'checkbox',checked:draft.workbuddy.enabled});
+    const auto = node('input', {type:'checkbox',checked:draft.workbuddy.autoCheckin});
+    const data = input(draft.workbuddy.dshDataDir, {placeholder:'可选：已有 DSH 的 DLC 资料目录'});
+    const result = node('div', {class:'stack',role:'status'});
+    async function inspect(region, operation) {
+      const value = await rpc('workbuddy', {region,operation});
+      result.replaceChildren(muted(value.loggedIn === false ? value.error : `${region === 'cn' ? '国内版' : '国际版'}：剩余 ${value.remaining ?? '未知'} credits`),
+        value.checkin ? muted(value.checkin.todayCheckedIn ? '上游确认今日已签到' : value.checkin.active ? '今日尚未签到' : '当前没有可领取的签到活动') : null,
+        value.checkin?.claimedCredit == null ? null : muted('本次实际领取 ' + value.checkin.claimedCredit + ' credits'),
+        value.checkinError ? muted(value.checkinError) : null);
+    }
+    return section('WorkBuddy 模型与积分',
+      field('启用 WorkBuddy（需要现有 Node.js 20+ 与 WorkBuddy 登录）', enabled),
+      field('可选：复用指定 DSH 资料目录内的现有 WorkBuddy 登录', data),
+      field('打开管理器时检查并尝试领取国内签到积分（每天一次）', auto),
+      muted('只使用当前账号，不切换账号池。国内签到以上游状态为准；国际版没有此接口，不会自动聊天获取活跃奖励。登录值仅用于后台认证，不回传界面。'),
+      button('保存 WorkBuddy 设置', async () => {
+        await saveConfig(latest => {
+          latest.workbuddy = {enabled:enabled.checked,autoCheckin:auto.checked,dshDataDir:data.value.trim()};
+          if (!enabled.checked) for (const role of ['project','daily']) if (latest.roleBindings[role]?.provider === 'workbuddy') {
+            latest.roleBindings[role] = null;roleDraft[role] = null;roleProviders[role] = '';
+          }
+        });
+        render();
+      }, {primary:true}),
+      actions(button('查询国内模型与积分', async () => { await inspect('cn','inspect'); await loadModels(); }),
+        button('查询国际模型与积分', async () => { await inspect('global','inspect'); await loadModels(); }),
+        button('领取今日国内签到', () => inspect('cn','checkin'))), result);
+  }
   function render() {
-    const entries = options();
-    const bindings = [['', '未指定'], ...entries.map(([id, label]) => [id, label])];
-    const project = select(bindings, choiceKey(draft.roleBindings.project));
-    const daily = select(bindings, choiceKey(draft.roleBindings.daily));
+    roleSection = node('section', { class: 'card stack' });
+    renderRoles();
     const qoder = input(draft.qoderPath);
     const qoderModel = input(draft.qoderModel);
     const qoderRegion = select([['cn', '中国区'], ['international', '国际区']], draft.qoderRegion);
     const imported = node('div', { class: 'fields' });
     const transfer = node('textarea', { rows: 6, spellcheck: 'false', placeholder: '粘贴 OpenCode 配置文本' });
     body.replaceChildren(
-      section('任务与模型分工',
-        muted('项目规划选能力更强的模型，负责用途、模块/区块索引和知识框架；日常伴读可选更经济的模型。两者独立保存，每次调用仍先确认费用。'),
-        node('div', { class: 'field-grid' }, field('项目规划与知识框架', project), field('日常伴读与追问', daily)),
-        button('读取 Qoder 模型目录', async () => {
-          draft.roleBindings.project = entries.find(([id]) => id === project.value)?.[2] ?? null;
-          draft.roleBindings.daily = entries.find(([id]) => id === daily.value)?.[2] ?? null;
-          modelCatalog = await rpc('models');
-          render();
-          if (modelCatalog.warnings?.length) message(modelCatalog.warnings.join('\n'), true);
-        }),
-        button('保存角色', async () => {
-          await saveConfig(latest => {
-            latest.roleBindings.project = entries.find(([id]) => id === project.value)?.[2] ?? null;
-            latest.roleBindings.daily = entries.find(([id]) => id === daily.value)?.[2] ?? null;
-          });
-        }, { primary: true })),
+      roleSection,
       section('API 连接',
         draft.connections.length === 0 && muted('暂无自定义连接。'),
         draft.connections.map(record => node('article', {},
@@ -587,7 +667,8 @@ async function connections(turn) {
             updateQoderDefaults(latest, { qoderPath: qoder.value.trim(), qoderModel: qoderModel.value.trim(), qoderRegion: qoderRegion.value });
           });
           render();
-        }))),
+        })), quota),
+      workbuddyEditor(),
       section('已有 DeepSeek 连接',
         ['official', 'relay'].map(deepseekEditor)),
       section('导入 OpenCode',
@@ -618,6 +699,8 @@ async function connections(turn) {
   }
   render();
   page.replaceChildren(heading('AI 连接', '管理模型接口、凭据和项目分工。测试仅查询模型列表。', button('刷新', () => navigate('connections'))), body);
+  loadModels().catch(error => { if (turn === generation) message('模型目录读取失败：' + String(error), true); });
+  loadQuota().catch(error => { if (turn === generation) quota.replaceChildren(muted('额度读取失败：' + String(error))); });
 }
 
 async function setup(turn) {
@@ -688,7 +771,10 @@ async function navigate(name) {
   page.setAttribute('aria-busy', 'true');
   try {
     await views[name](current);
-    if (name === 'memory' && current === generation) await invoke('report_startup_ready', { error: null });
+    if (name === 'memory' && current === generation) {
+      if (startupCheck) { await rpc('models', {offline:true}); await rpc('usage'); }
+      await invoke('report_startup_ready', { error: null });
+    }
   }
   catch (error) {
     if (current !== generation) return;
@@ -717,4 +803,14 @@ window.addEventListener('keydown', event => {
     navigate(nav[idx].dataset.page);
   }
 });
-navigate('memory');
+invoke('runtime_flags').then(async flags => {
+  startupCheck = flags.startupCheck === true;
+  await navigate('memory');
+  if (!startupCheck) {
+    invoke('startup_services').then(result => {
+      if (result.checkin?.claimedCredit != null) message('WorkBuddy 今日签到已领取 ' + result.checkin.claimedCredit + ' credits。');
+      else if (result.checkinError) message(result.checkinError, true);
+      else if (result.loggedIn === false) message('WorkBuddy 自动签到未执行：请先在官方客户端或原插件中登录。');
+    }).catch(() => message('WorkBuddy 启动检查未完成，可在 AI 连接中重试。', true));
+  }
+}).catch(error => message('启动状态读取失败：' + String(error), true));

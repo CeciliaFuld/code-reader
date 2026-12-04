@@ -1,11 +1,11 @@
 use super::{
-    request_failure, valid_model, ProviderChoice, ProviderConfig, ProviderEvent, Usage,
-    UsageReading, MAX_FRAME_BYTES, MAX_MODEL_OUTPUT_BYTES,
+    request_failure, valid_model, CreditModelInfo, ModelUsage, ProviderChoice, ProviderConfig,
+    ProviderEvent, Usage, UsageReading, MAX_FRAME_BYTES, MAX_MODEL_OUTPUT_BYTES,
 };
 use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
@@ -35,7 +35,7 @@ struct CommandSpec {
     args: Vec<OsString>,
 }
 
-fn cli_path(path: &Path) -> PathBuf {
+pub(super) fn cli_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -162,7 +162,7 @@ impl CommandSpec {
     }
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
+pub(super) fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -214,10 +214,10 @@ fn npm_entry(executable: &Path, region: &str) -> Result<PathBuf> {
         })
 }
 
-struct WorkDir(PathBuf);
+pub(super) struct WorkDir(pub(super) PathBuf);
 
 impl WorkDir {
-    fn new(parent: &Path) -> Result<Self> {
+    pub(super) fn new(parent: &Path) -> Result<Self> {
         std::fs::create_dir_all(parent)
             .map_err(|_| anyhow::anyhow!("无法打开 Qoder 私有工作目录"))?;
         let path =
@@ -260,11 +260,11 @@ impl Drop for WorkDir {
 }
 
 #[cfg(windows)]
-struct ProcessJob(std::os::windows::io::OwnedHandle);
+pub(super) struct ProcessJob(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 impl ProcessJob {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         use std::{
             mem::size_of,
             os::windows::io::{AsRawHandle, FromRawHandle},
@@ -303,16 +303,16 @@ impl ProcessJob {
 }
 
 #[cfg(not(windows))]
-struct ProcessJob;
+pub(super) struct ProcessJob;
 
 #[cfg(not(windows))]
 impl ProcessJob {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         bail!("Qoder CLI 适配需要 Windows 进程组支持")
     }
 }
 
-fn spawn_managed(cmd: &mut Command, job: &ProcessJob) -> Result<tokio::process::Child> {
+pub(super) fn spawn_managed(cmd: &mut Command, job: &ProcessJob) -> Result<tokio::process::Child> {
     #[cfg(windows)]
     {
         let mut child = cmd
@@ -391,6 +391,28 @@ async fn capability_help(
 
 type ModelCache = HashMap<(String, String), (Instant, Vec<String>)>;
 static MODELS: LazyLock<Mutex<ModelCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static MODEL_DETAILS: LazyLock<Mutex<HashMap<(String, String), Vec<CreditModelInfo>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn invalidate_models(config: &ProviderConfig) {
+    MODELS
+        .lock()
+        .unwrap()
+        .remove(&(config.qoder_path.clone(), config.qoder_region.clone()));
+    MODEL_DETAILS
+        .lock()
+        .unwrap()
+        .remove(&(config.qoder_path.clone(), config.qoder_region.clone()));
+}
+
+pub(super) fn model_details(config: &ProviderConfig) -> Vec<CreditModelInfo> {
+    MODEL_DETAILS
+        .lock()
+        .unwrap()
+        .get(&(config.qoder_path.clone(), config.qoder_region.clone()))
+        .cloned()
+        .unwrap_or_default()
+}
 
 pub(super) async fn list_models(config: &ProviderConfig) -> Result<Vec<String>> {
     let key = (config.qoder_path.clone(), config.qoder_region.clone());
@@ -403,42 +425,165 @@ pub(super) async fn list_models(config: &ProviderConfig) -> Result<Vec<String>> 
     if let Some(models) = cached {
         return Ok(models);
     }
-    let cwd = WorkDir::new(&std::env::temp_dir())?;
-    capability_help(config, &cwd.0, &CancellationToken::new()).await?;
-    let mut spec = CommandSpec::new(config, &cwd.0)?;
-    spec.arg("--list-models");
-    let output = probe(&spec, LIST_TIMEOUT).await?;
-    let models = parse_models(&output);
-    ensure!(!models.is_empty(), "Qoder CLI 模型列表格式无法识别");
+    let response = control_query(
+        config,
+        &std::env::temp_dir(),
+        "daemon.get_models",
+        serde_json::json!({"fetchStrategy":"live"}),
+    )
+    .await?;
+    let details = parse_model_details(&response);
+    let models = details
+        .iter()
+        .map(|model| model.name.clone())
+        .collect::<Vec<_>>();
+    ensure!(
+        !models.is_empty(),
+        "Qoder CLI 未返回可用模型，请检查登录状态与 SDK daemon v2 支持"
+    );
+    MODEL_DETAILS.lock().unwrap().insert(key.clone(), details);
     let mut cache = MODELS.lock().unwrap();
     cache.retain(|_, (stored, _)| stored.elapsed() < MODEL_TTL);
     cache.insert(key, (Instant::now(), models.clone()));
     Ok(models)
 }
 
-fn parse_models(output: &str) -> Vec<String> {
-    let clean = strip_terminal(output);
-    let mut seen = BTreeSet::new();
-    clean
-        .lines()
-        .filter_map(|line| {
-            let line = line
-                .trim()
-                .trim_start_matches(|c: char| matches!(c, '-' | '*' | '●' | '│' | '✓'))
-                .trim();
-            let model = line.split_whitespace().next()?;
-            let model = model.trim_matches(|c: char| matches!(c, '`' | '"' | ',' | '│'));
-            let ascii_name = model
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-/".contains(&byte));
-            let header = matches!(
-                model.to_ascii_lowercase().as_str(),
-                "available" | "models" | "model" | "qoder" | "error" | "warn" | "warning" | "info"
-            );
-            (valid_model(model) && ascii_name && !header && seen.insert(model.to_owned()))
-                .then(|| model.to_owned())
+fn parse_model_details(value: &Value) -> Vec<CreditModelInfo> {
+    value
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            if model.get("isEnabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let id = model.get("value").or_else(|| model.get("id"))?.as_str()?;
+            let name = model
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            if !valid_model(id) || !valid_model(name) {
+                return None;
+            }
+            Some(CreditModelInfo {
+                id: id.into(),
+                name: name.into(),
+                credit_multiplier: nonnegative(model.get("priceFactor").and_then(Value::as_f64)),
+                is_free: model.get("isFree").and_then(Value::as_bool),
+            })
         })
         .collect()
+}
+
+async fn control_query(
+    config: &ProviderConfig,
+    workdir: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let cwd = WorkDir::new(workdir)?;
+    let mcp = empty_mcp_config(&cwd.0)?;
+    let mut spec = CommandSpec::new(config, &cwd.0)?;
+    spec.isolate(&mcp);
+    for argument in [
+        "--sdk",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--no-session-persistence",
+    ] {
+        spec.arg(argument);
+    }
+    let job = ProcessJob::new()?;
+    let mut command = spec.command();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = spawn_managed(&mut command, &job)?;
+    let mut writer = child.stdin.take().expect("piped stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let operation = async {
+        for (kind, arguments) in [
+            (
+                "daemon.initialize",
+                serde_json::json!({"daemon_protocol_version":2,"sdk_version":"code-reader","sdk_language":"rust","capabilities":["multi_session_v2"],"auth":{"type":"qodercli"}}),
+            ),
+            (method, params),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut request = arguments;
+            request["type"] = serde_json::json!(kind);
+            let frame =
+                serde_json::json!({"type":"control_request","request_id":id,"request":request});
+            writer.write_all(format!("{frame}\n").as_bytes()).await?;
+            let mut total = 0;
+            loop {
+                let mut line = String::new();
+                let bytes = (&mut reader)
+                    .take((MAX_FRAME_BYTES - total + 1) as u64)
+                    .read_line(&mut line)
+                    .await?;
+                ensure!(
+                    bytes != 0,
+                    "Qoder 控制连接提前退出，请使用支持 SDK daemon v2 的已登录 CLI"
+                );
+                total += bytes;
+                ensure!(total <= MAX_FRAME_BYTES, "Qoder 控制响应超过大小限制");
+                let Ok(packet) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = &packet["response"];
+                if packet["type"] != "control_response" || response["request_id"] != id {
+                    continue;
+                }
+                // 控制错误可能带账户信息，不回传原始错误或远端响应。
+                ensure!(
+                    response["subtype"] == "success",
+                    "Qoder 控制查询失败，请核对登录状态与 CLI 版本"
+                );
+                if kind == method {
+                    return Ok(response["response"].clone());
+                }
+                break;
+            }
+        }
+        anyhow::bail!("Qoder 控制响应未完成")
+    };
+    let result = tokio::time::timeout(LIST_TIMEOUT, operation)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Qoder 目录/额度查询超时；未发起生成")));
+    let _ = child.start_kill();
+    drop(job);
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    result
+}
+
+fn parse_control_usage(value: &Value) -> Result<UsageReading> {
+    let usage = &value["usage"];
+    let number = |bucket: &str, key: &str| nonnegative(usage[bucket][key].as_f64());
+    ensure!(
+        ["userQuota", "addOnQuota", "orgResourcePackage"]
+            .iter()
+            .any(|bucket| usage[*bucket].is_object()),
+        "Qoder 未提供账户额度，不能用本次会话消耗推算账户余额"
+    );
+    Ok(UsageReading {
+        source: "qoderControl".into(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        raw: "Qoder SDK daemon v2 实时账户额度；不由本应用账本推算".into(),
+        plan: usage["userType"].as_str().map(str::to_owned),
+        plan_used: number("userQuota", "used"),
+        plan_total: number("userQuota", "total"),
+        add_on_used: number("addOnQuota", "used"),
+        add_on_total: number("addOnQuota", "total"),
+        plan_remaining: number("userQuota", "remaining"),
+        add_on_remaining: number("addOnQuota", "remaining"),
+        org_remaining: number("orgResourcePackage", "remaining"),
+    })
 }
 
 #[derive(Default)]
@@ -521,8 +666,15 @@ impl QoderStream {
                 // CLI 的错误结果可能以 0 填充未结算用量，无法用它确认这次未扣费。
                 let credits = nonnegative(value.get("total_credits").and_then(Value::as_f64))
                     .filter(|credits| !failed || *credits > 0.0);
+                let model_usage = parse_model_usage(&value);
+                let tokens = &value["usage"];
                 self.result = Some(Usage {
                     credits,
+                    input_tokens: tokens["input_tokens"].as_u64(),
+                    output_tokens: tokens["output_tokens"].as_u64(),
+                    cache_hit_tokens: tokens["cache_read_input_tokens"].as_u64(),
+                    cache_miss_tokens: tokens["prompt_cache_miss_tokens"].as_u64(),
+                    model_usage,
                     duration_ms: value.get("duration_ms").and_then(Value::as_u64),
                     currency: Some("credits".into()),
                     known: credits.is_some(),
@@ -756,7 +908,34 @@ fn parse_usage(output: &str) -> Option<UsageReading> {
         plan_total: plan_credits.map(|(_, total)| total),
         add_on_used: addon_credits.map(|(used, _)| used),
         add_on_total: addon_credits.map(|(_, total)| total),
+        ..UsageReading::default()
     })
+}
+
+fn parse_model_usage(value: &Value) -> HashMap<String, ModelUsage> {
+    value
+        .get("modelUsage")
+        .or_else(|| value.get("model_usage"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(model, _)| valid_model(model))
+        .map(|(model, usage)| {
+            (
+                model.clone(),
+                ModelUsage {
+                    credits: nonnegative(usage["credits"].as_f64()),
+                    original_credits: nonnegative(usage["original_credits"].as_f64()),
+                    input_tokens: usage["inputTokens"]
+                        .as_u64()
+                        .or_else(|| usage["input_tokens"].as_u64()),
+                    output_tokens: usage["outputTokens"]
+                        .as_u64()
+                        .or_else(|| usage["output_tokens"].as_u64()),
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -854,87 +1033,46 @@ pub(super) fn usage_in_pty(config: &ProviderConfig, workdir: &Path) -> Result<Us
 }
 
 pub(super) async fn read_usage(config: &ProviderConfig, workdir: &Path) -> Result<UsageReading> {
-    #[cfg(windows)]
-    {
-        let input = serde_json::to_vec(config)?;
-        ensure!(
-            input.len() <= MAX_FRAME_BYTES,
-            "Qoder 额度配置超过大小限制，请手动录入额度"
-        );
-        // 父进程持有临时目录和 Job，ConPTY 初始化或退出卡住时仍可结束整棵进程树。
-        let cwd = WorkDir::new(workdir)?;
-        let job = ProcessJob::new()?;
-        let mut command = Command::new(std::env::current_exe()?);
-        command
-            .args(["--usage-worker", "--work-dir"])
-            .arg(&cwd.0)
-            .current_dir(&cwd.0)
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = spawn_managed(&mut command, &job)
-            .map_err(|error| error.context("无法启动 Qoder 额度读取，请手动录入"))?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child
-            .stdout
-            .take()
-            .expect("piped stdout")
-            .take((MAX_FRAME_BYTES + 1) as u64);
-        let read = async {
-            let write_config = async {
-                stdin
-                    .write_all(&input)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Qoder 额度读取进程未接收配置，请手动录入"))?;
-                drop(stdin);
-                Ok::<_, anyhow::Error>(())
-            };
-            let read_report = async {
-                let mut output = Vec::new();
-                stdout
-                    .read_to_end(&mut output)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("无法读取 Qoder 额度结果，请手动录入"))?;
-                ensure!(
-                    output.len() <= MAX_FRAME_BYTES,
-                    "Qoder 额度结果超过大小限制，请手动录入"
-                );
-                Ok::<_, anyhow::Error>(output)
-            };
-            let (_, output) = tokio::try_join!(write_config, read_report)?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|_| anyhow::anyhow!("无法确认 Qoder 额度读取结果，请手动录入"))?;
-            ensure!(
-                status.success(),
-                "未从 Qoder /usage 读到额度，请检查 CLI 登录状态或手动录入"
-            );
-            serde_json::from_slice::<UsageReading>(&output)
-                .map_err(|_| anyhow::anyhow!("Qoder 额度结果格式无效，请手动录入"))
-        };
-        let result = tokio::time::timeout(Duration::from_secs(20), read)
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Qoder 额度读取超时，请手动录入")));
-        drop(job);
-        if result.is_err() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        }
-        result
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (config, workdir);
-        bail!("Qoder 额度自动读取需要 Windows 终端，请手动录入")
-    }
+    let response = control_query(
+        config,
+        workdir,
+        "daemon.get_usage_info",
+        serde_json::json!({}),
+    )
+    .await?;
+    parse_control_usage(&response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_quota_preserves_remaining_and_does_not_invent_account_quota() {
+        let reading = parse_control_usage(&json!({"usage":{"userType":"test","userQuota":{"total":0,"used":0,"remaining":0},"addOnQuota":{"total":100,"used":25,"remaining":75}}})).unwrap();
+        assert_eq!(reading.plan_remaining, Some(0.0));
+        assert_eq!(reading.add_on_remaining, Some(75.0));
+        assert!(parse_control_usage(&json!({"session":{"total_credits":3.0}})).is_err());
+    }
+
+    #[test]
+    fn live_models_and_result_usage_keep_names_factors_and_cumulative_scope_separate() {
+        let models = parse_model_details(
+            &json!({"models":[{"value":"kmodel_latest","displayName":"Kimi-K3.1-Pro","priceFactor":1.0},{"value":"qmodel_latest","displayName":"Qwen4-Max","priceFactor":0.4},{"value":"disabled","isEnabled":false}]}),
+        );
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].credit_multiplier, Some(0.4));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = QoderStream::default();
+        for _ in 0..2 {
+            stream.line(json!({"type":"result","result":"ok","total_credits":0.37,"modelUsage":{"kmodel_latest":{"credits":0.37,"inputTokens":41,"outputTokens":9}},"usage":{"input_tokens":41,"output_tokens":9,"cache_creation_input_tokens":5}}), &tx).unwrap();
+        }
+        let usage = stream.result.unwrap();
+        assert_eq!(usage.credits, Some(0.37));
+        assert_eq!(usage.model_usage["kmodel_latest"].input_tokens, Some(41));
+        assert_eq!(usage.cache_miss_tokens, None, "缓存写入不等于缓存未命中");
+    }
 
     #[cfg(windows)]
     #[test]

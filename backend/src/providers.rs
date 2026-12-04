@@ -1,13 +1,16 @@
 mod api;
+mod catalog_cache;
 mod deepseek;
 mod http_stream;
 mod opencode;
 mod qoder;
+mod workbuddy;
 
 pub use opencode::import_opencode;
 
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -24,6 +27,7 @@ pub struct ProviderConfig {
     pub qoder_path: String,
     pub qoder_region: String,
     pub qoder_model: String,
+    pub workbuddy: WorkBuddyConfig,
     pub routes: Routes,
     pub connections: Vec<ApiConnection>,
     pub role_bindings: RoleBindings,
@@ -39,6 +43,7 @@ impl Default for ProviderConfig {
             qoder_path: "qodercli".into(),
             qoder_region: "international".into(),
             qoder_model: "Efficient".into(),
+            workbuddy: WorkBuddyConfig::default(),
             routes: Routes::default(),
             connections: Vec::new(),
             role_bindings: RoleBindings::default(),
@@ -48,6 +53,14 @@ impl Default for ProviderConfig {
             max_output_tokens: 1800,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkBuddyConfig {
+    pub enabled: bool,
+    pub auto_checkin: bool,
+    pub dsh_data_dir: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +199,17 @@ pub struct Usage {
     pub cost: Option<f64>,
     pub currency: Option<String>,
     pub known: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_usage: HashMap<String, ModelUsage>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub credits: Option<f64>,
+    pub original_credits: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
 }
 
 pub enum ProviderEvent {
@@ -215,17 +239,30 @@ fn request_failure(message: impl Into<String>, usage: Usage) -> anyhow::Error {
     .into()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalog {
     pub qoder: Vec<String>,
+    #[serde(default)]
+    pub qoder_details: Vec<CreditModelInfo>,
+    #[serde(default)]
+    pub workbuddy: HashMap<String, Vec<CreditModelInfo>>,
     pub official: Vec<String>,
     pub relay: Vec<String>,
     pub connections: Vec<ConnectionModels>,
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditModelInfo {
+    pub id: String,
+    pub name: String,
+    pub credit_multiplier: Option<f64>,
+    pub is_free: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionModels {
     pub id: String,
@@ -241,7 +278,7 @@ pub struct ConnectionStatus {
     pub models: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageReading {
     pub source: String,
@@ -252,6 +289,12 @@ pub struct UsageReading {
     pub plan_total: Option<f64>,
     pub add_on_used: Option<f64>,
     pub add_on_total: Option<f64>,
+    #[serde(default)]
+    pub plan_remaining: Option<f64>,
+    #[serde(default)]
+    pub add_on_remaining: Option<f64>,
+    #[serde(default)]
+    pub org_remaining: Option<f64>,
 }
 
 fn route_config<'a>(config: &'a ProviderConfig, route: &str) -> Result<&'a RouteConfig> {
@@ -303,6 +346,13 @@ fn validate_choice(config: &ProviderConfig, choice: &ProviderChoice) -> Result<(
     ensure!(valid_model(&choice.model), "请选择有效的模型");
     match choice.provider.as_str() {
         "qoder" => ensure!(choice.route == "official", "Qoder 只支持官方 CLI"),
+        "workbuddy" => {
+            ensure!(config.workbuddy.enabled, "请先在 AI 连接中启用 WorkBuddy");
+            ensure!(
+                matches!(choice.route.as_str(), "cn" | "global"),
+                "未知的 WorkBuddy 地区"
+            );
+        }
         "deepseek" => {
             route_config(config, &choice.route)?;
         }
@@ -421,6 +471,7 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
             Some("credits".into()),
             "Qoder 按实际 credits 扣费，本次费用未知，完成后读取 CLI 用量。".into(),
         ),
+        "workbuddy" => (None, Some("credits".into()), "代码会发送给所选地区 WorkBuddy 当前登录账号的模型；参考倍率不是固定扣分，实际 credits 以上游返回为准，缺失时记为未知。不自动重试或换账号。".into()),
         "deepseek" => {
             let route = route_config(config, &choice.route)?;
             destination = Some(
@@ -545,6 +596,7 @@ pub async fn run_messages(
     quote(config, choice, &input)?;
     match choice.provider.as_str() {
         "qoder" => qoder::run(config, choice, &input, work_dir, true, cancel, tx).await,
+        "workbuddy" => workbuddy::run(config, choice, prompt, messages, work_dir, cancel, tx).await,
         "deepseek" => deepseek::run(config, choice, prompt, messages, cancel, tx).await,
         "api" => api::run(config, choice, prompt, messages, cancel, tx).await,
         _ => unreachable!("choice validated by quote"),
@@ -577,12 +629,18 @@ fn chat_messages(prompt: &str, messages: &[ChatMessage]) -> Vec<serde_json::Valu
         .collect()
 }
 
-pub async fn list_models(config: &ProviderConfig) -> ModelCatalog {
+pub async fn list_models(config: &ProviderConfig, data: &Path, refresh: bool) -> ModelCatalog {
+    if refresh {
+        qoder::invalidate_models(config);
+    }
+    let saved = catalog_cache::load(data, config);
     let qoder = qoder::list_models(config).await;
     let official = deepseek::cached_models(config, "official");
     let relay = deepseek::cached_models(config, "relay");
     let mut catalog = ModelCatalog {
         qoder: vec![],
+        qoder_details: vec![],
+        workbuddy: HashMap::new(),
         official: vec![],
         relay: vec![],
         connections: config
@@ -597,21 +655,60 @@ pub async fn list_models(config: &ProviderConfig) -> ModelCatalog {
             .collect(),
         warnings: vec![],
     };
-    for (result, models, configured) in [
-        (qoder, &mut catalog.qoder, &config.qoder_model),
+    for (result, models, configured, cached) in [
+        (qoder, &mut catalog.qoder, &config.qoder_model, &saved.qoder),
         (
             official,
             &mut catalog.official,
             &config.routes.official.model,
+            &saved.official,
         ),
-        (relay, &mut catalog.relay, &config.routes.relay.model),
+        (
+            relay,
+            &mut catalog.relay,
+            &config.routes.relay.model,
+            &saved.relay,
+        ),
     ] {
         match result {
             Ok(discovered) => *models = discovered,
-            Err(error) => catalog.warnings.push(error.to_string()),
+            Err(error) => {
+                *models = cached.clone();
+                catalog.warnings.push(error.to_string());
+            }
         }
         if !configured.is_empty() && !models.contains(configured) {
             models.insert(0, configured.clone());
+        }
+    }
+    catalog.qoder_details = qoder::model_details(config);
+    if catalog.qoder_details.is_empty() {
+        catalog.qoder_details = saved.qoder_details;
+    }
+    if config.workbuddy.enabled {
+        for region in ["cn", "global"] {
+            match workbuddy::account_action(config, data, "models", region).await {
+                Ok(value) => {
+                    let models =
+                        serde_json::from_value::<Vec<CreditModelInfo>>(value["models"].clone())
+                            .unwrap_or_default();
+                    catalog.workbuddy.insert(region.into(), models);
+                    if value["loggedIn"] == false {
+                        catalog
+                            .warnings
+                            .push(format!("WorkBuddy {region} 未检测到当前登录"));
+                    }
+                }
+                Err(_) => {
+                    catalog.workbuddy.insert(
+                        region.into(),
+                        saved.workbuddy.get(region).cloned().unwrap_or_default(),
+                    );
+                    catalog
+                        .warnings
+                        .push(format!("WorkBuddy {region} 目录读取失败，保留已缓存列表"));
+                }
+            }
         }
     }
     for (models, route) in [
@@ -626,7 +723,39 @@ pub async fn list_models(config: &ProviderConfig) -> ModelCatalog {
             }
         }
     }
+    if let Err(error) = catalog_cache::save(data, config, &catalog) {
+        catalog
+            .warnings
+            .push(format!("模型目录缓存未保存：{error}"));
+    }
     catalog
+}
+
+pub fn cached_model_catalog(config: &ProviderConfig, data: &Path) -> ModelCatalog {
+    catalog_cache::load(data, config)
+}
+
+pub fn remember_connection_models(
+    data: &Path,
+    config: &ProviderConfig,
+    status: &ConnectionStatus,
+) -> Result<()> {
+    let mut catalog = catalog_cache::load(data, config);
+    match status.route.as_str() {
+        "official" => catalog.official = status.models.clone(),
+        "relay" => catalog.relay = status.models.clone(),
+        _ => return Ok(()),
+    }
+    catalog_cache::save(data, config, &catalog)
+}
+
+pub async fn workbuddy_account(
+    config: &ProviderConfig,
+    data: &Path,
+    operation: &str,
+    region: &str,
+) -> Result<Value> {
+    workbuddy::account_action(config, data, operation, region).await
 }
 
 pub async fn test_connection(config: &ProviderConfig, route: &str) -> Result<ConnectionStatus> {
