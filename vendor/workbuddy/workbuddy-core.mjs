@@ -291,10 +291,15 @@ function stripRegistryQuotes(value) {
 }
 function queryRegistry(args) {
   try {
-    return execFileSync("reg", [...args], REGISTRY_PROBE_OPTIONS);
+    return decodeRegistryOutput(execFileSync("reg", [...args], { ...REGISTRY_PROBE_OPTIONS, encoding: "buffer" }));
   } catch {
     return;
   }
+}
+function decodeRegistryOutput(output) {
+  // 中文 Windows 的 reg.exe 重定向输出可能仍用 CP936；按 UTF-8 误读会使中文安装路径失真。
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(output); }
+  catch { return new TextDecoder("gb18030").decode(output); }
 }
 var REGISTRY_PROBE_OPTIONS = {
   encoding: "utf8",
@@ -4599,6 +4604,8 @@ export {
   WorkBuddyCredentialStore,
   WorkBuddyUpstreamClient,
   defaultDesktopAuthCandidates,
+  decodeRegistryOutput,
+  discoverAppExecutable,
   hasEncryptedCredentialFields,
   parseWorkBuddyAuth,
   prepareChatBody,

@@ -14,6 +14,7 @@ const request = JSON.parse(input);
 const region = request.region;
 if (!['cn', 'global'].includes(region)) throw new Error('Invalid region');
 let loginProblem = '未读取到该地区当前 WorkBuddy 登录，请先在官方客户端登录。';
+const loginDiagnostic = {currentFiles:0,encryptedFiles:0,parsedAccounts:0,nodeVersion:process.versions.node};
 
 async function currentCredential() {
   let key;
@@ -21,8 +22,15 @@ async function currentCredential() {
     let text;
     try { text = await fs.readFile(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     if (Buffer.byteLength(text) > 1024 * 1024) continue;
-    if (core.hasEncryptedCredentialFields(text)) key ??= await core.readAtRestKey();
+    loginDiagnostic.currentFiles++;
+    if (core.hasEncryptedCredentialFields(text)) {
+      loginDiagnostic.encryptedFiles++;
+      loginDiagnostic.componentFound = Boolean(core.discoverAppExecutable());
+      if (!loginDiagnostic.componentFound) { loginProblem = '已发现加密登录，但未定位到 WorkBuddy 本机程序组件；请核对安装位置，无需反复登录。';continue; }
+      key ??= await core.readAtRestKey();
+    }
     const credential = core.parseWorkBuddyAuth(text, file, key);
+    if (credential) loginDiagnostic.parsedAccounts++;
     if (credential && core.regionOf(credential.domain) === region) return credential;
   }
   if (request.dshDataDir && path.isAbsolute(request.dshDataDir)) {
@@ -46,7 +54,7 @@ try {
   const credential = await currentCredential();
   if (!credential) {
     if (request.operation === 'generate') throw new Error('No current login');
-    output({type:'result',data:{region,loggedIn:false,models:[],error:loginProblem}});
+    output({type:'result',data:{region,loggedIn:false,models:[],error:loginProblem,diagnostic:loginDiagnostic}});
   } else {
     const client = new core.WorkBuddyUpstreamClient();
     if (request.operation === 'generate') {

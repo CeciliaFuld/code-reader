@@ -3,7 +3,7 @@
   "displayName": "Code Reader",
   "description": "在 VS Code 中阅读项目源码、查看上下文并检验理解。",
   "publisher": "code-reader-local",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "engines": {
     "vscode": "^1.96.0"
   },

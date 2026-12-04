@@ -52,7 +52,9 @@ CLI 在独立工作目录运行，关闭工具、MCP、hooks、自动重试及�
 
 国际版没有同一个国内签到接口，不显示为“自动已领”。[官方国际活动说明](https://www.codebuddy.ai/docs/workbuddy/Subscription)规定有效客户端活动后结算，不需要手动领取；Code Reader 不自动发送聊天来制造活跃。活动是否开放、到账数量与时间以上游为准。接口拒绝、账户未登录或状态未知均不会记作领取成功。
 
-该连接参考 [dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy) 的 MIT 独立上游组件，非官方开放 API，兼容性可能变化。本次通过模拟验证分区、签到幂等、中文流与费用末帧；真实本机登录尚未检出，因此实际生成与到账未验证。
+连接不要求 WorkBuddy 界面常驻。保留本机客户端和有效登录后，伴读可在后台查询；读取受保护登录时可能短暂调用已安装客户端的隐藏组件。首次登录及登录失效后仍可能需要在官方客户端认证。0.2.8 修复中文 Windows 注册表编码导致自定义安装目录无法识别的问题，无需修改系统环境变量。没有关闭用户正在使用的客户端进行对照测试。
+
+该连接参考 [dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy) 的 MIT 独立上游组件，非官方开放 API，兼容性可能变化。本次通过模拟验证分区、签到幂等、中文流与费用末帧；国际版现有登录、模型与余额已只读验证，实际生成与国内签到到账仍未验证。
 
 ## DeepSeek 官方或中转
 
