@@ -2,9 +2,9 @@
 
 把本地项目变成可以持续追问、回看和检验理解的阅读材料。Code Reader 由 **VS Code 伴读侧栏、Windows 桌面管理器和共享 Rust 后台**组成：先建立代码索引，再围绕选区或完整函数解释、追问、出题和反馈。
 
-**当前本地试用版本：0.2.12，Windows x64；公开预览版仍为 0.2.7。** 新增独立阅读页、项目总览记忆库创建按钮，并修复项目/模型切换后的配置与计价问题。 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
+**当前公开预览版本：0.2.12，Windows x64。** 新增独立阅读页、项目总览记忆库创建按钮，并修复项目/模型切换后的配置与计价问题。 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
 
-[下载已发布版本](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.7) · [完整配置说明](docs/configuration.md) · [人工验收流程](docs/manual-test.md) · [架构说明](docs/architecture.md) · [版本记录](CHANGELOG.md)
+[下载已发布版本](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.12) · [完整配置说明](docs/configuration.md) · [人工验收流程](docs/manual-test.md) · [架构说明](docs/architecture.md) · [版本记录](CHANGELOG.md)
 
 ![Code Reader 架构图](docs/architecture.png)
 
