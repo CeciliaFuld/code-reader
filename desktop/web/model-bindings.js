@@ -34,7 +34,7 @@ export function bindingOptions(config, catalog = {}) {
     }
   }
   for (const record of config.connections ?? []) {
-    for (const model of new Set([record.model, ...(record.models ?? [])])) add({ provider: 'api', route: record.id, model }, record.name + ' · ' + model);
+    for (const model of new Set([record.model, ...(record.models ?? []), ...Object.keys(record.modelPrices ?? {})])) add({ provider: 'api', route: record.id, model }, record.name + ' · ' + model);
   }
   if (config.workbuddy?.enabled) for (const region of ['cn', 'global']) {
     for (const model of catalog.workbuddy?.[region] ?? []) {

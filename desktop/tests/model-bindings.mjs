@@ -19,3 +19,7 @@ assert(discovered.some(([,label,choice])=>choice.model==='Qwen4-Max'&&label.incl
 assert(discovered.some(([, ,choice])=>choice.provider==='deepseek'&&choice.route==='relay'));
 assert(discovered.some(([,label,choice])=>choice.provider==='workbuddy'&&choice.route==='cn'&&label.includes('x0.79')));
 console.log('未定价通道可见、实时目录与倍率、WorkBuddy 分区模型通过。');
+
+const apiConfig = { connections: [{ id: 'custom', name: 'Custom', model: 'default', modelPrices: { alternate: { inputPerMillion: 1, outputPerMillion: 2 } } }] };
+assert(bindingOptions(apiConfig).some(([, ,choice]) => choice.provider === 'api' && choice.model === 'alternate'));
+console.log('API 独立模型价格表进入角色选项通过。');

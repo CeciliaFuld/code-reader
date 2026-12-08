@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
@@ -14,6 +14,17 @@ test('同一官方连接可选两个已定价模型，不把未知模型退回�
   assert.deepEqual(pricedModels(config, { provider: 'deepseek', route: 'official' }), ['deepseek-flash', 'deepseek-v4-pro']);
   assert.equal(pricedModel(config, { provider: 'deepseek', route: 'official', model: 'deepseek-v4-pro' }), 'deepseek-v4-pro');
   assert.equal(pricedModel(config, { provider: 'deepseek', route: 'official', model: 'unknown' }), '');
+});
+
+test('自定义 API 的多个已定价模型都可选择，未定价模型保持不可用', () => {
+  const route = { baseUrl: 'https://example.test/v1', model: 'default', currency: 'CNY', inputPerMillion: 1, outputPerMillion: 2,
+    modelPrices: { other: { inputPerMillion: 3, outputPerMillion: 4 }, pending: { inputPerMillion: null, outputPerMillion: null } } };
+  const config: Config = { qoderPath: 'qodercli', qoderRegion: 'international', qoderModel: 'Efficient',
+    routes: { official: route, relay: route }, projectPolicies: {}, dailyLimit: null, monthlyLimit: null, maxOutputTokens: 1800,
+    connections: [{ ...route, id: 'custom', name: 'API', protocol: 'responses' }] };
+  assert.deepEqual(pricedModels(config, { provider: 'api', route: 'custom' }), ['default', 'other']);
+  assert.equal(pricedModel(config, { provider: 'api', route: 'custom', model: 'other' }), 'other');
+  assert.equal(pricedModel(config, { provider: 'api', route: 'custom', model: 'pending' }), '');
 });
 
 test('文件切换、引用和宿主重开保留对话归属，后台流只更新发起文件', async t => {
@@ -45,7 +56,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   let modalCount = 0;
   let acceptModal = false;
   const view = {
-    visible: true, show: () => undefined, onDidChangeVisibility: noop, onDidDispose: noop,
+    visible: true, show: () => undefined, onDidChangeVisibility: noop, onDidChangeViewState: noop, onDidDispose: noop, reveal: () => undefined,
     webview: {
       asWebviewUri: (uri: object) => uri, cspSource: 'test',
       onDidReceiveMessage(listener: typeof onMessage) { onMessage = listener; return noop(); },
@@ -61,7 +72,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   };
   const vscode = {
     Uri: { file: uris, joinPath: (uri: { fsPath: string }, ...parts: string[]) => uris(join(uri.fsPath, ...parts)) },
-    env: {}, extensions: { getExtension: () => undefined }, ConfigurationTarget: { Global: 1 },
+    ViewColumn: { Beside: -2 }, env: {}, extensions: { getExtension: () => undefined }, ConfigurationTarget: { Global: 1 },
     Range: class { start = { line: 0 }; end = { line: 0 }; },
     Selection: class {},
     TextEditorRevealType: { InCenterIfOutsideViewport: 0 },
@@ -74,6 +85,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
     },
     window: {
       activeTextEditor: a, onDidChangeWindowState: noop,
+      createWebviewPanel: () => view,
       showWarningMessage: (_message: string, _options: object, approve: string) => {
         modalCount++;
         return Promise.resolve(acceptModal ? approve : undefined);
@@ -126,8 +138,17 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   let duplicateApproval = false;
   let mismatchedQuote = false;
   let changeSnapshot = false;
+  let forceQuoteConfirmation = false;
   let approvedCount = 0;
   let quizTypesAvailable = true;
+  let dailyModel = 'DailyModel';
+  let summaryRoot = '';
+  let forceSummaryConfirmation = false;
+  let summaryModel = '';
+  let summaryResolve: ((value: unknown) => void) | undefined;
+  let summaryEvent: ((message: { id: string; type: string; data: object }) => void) | undefined;
+  const apiRoute = { baseUrl: 'https://example.test/v1', model: 'default', currency: 'CNY', inputPerMillion: 1, outputPerMillion: 2,
+    modelPrices: { alternate: { inputPerMillion: 3, outputPerMillion: 4 } } };
   let delta!: () => void;
   const calls: string[] = [];
   class FakeBackend {
@@ -142,12 +163,37 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
       calls.push(method);
       if (method === 'settings.get') return {
         config: { qoderModel: 'Efficient', projectPolicies: {},
-          roleBindings: { daily: { ...choice, model: 'DailyModel' }, project: { ...choice, model: 'OverviewModel' } } },
+          routes: {}, connections: [{ ...apiRoute, id: 'custom', name: 'API', protocol: 'responses' }],
+          roleBindings: { daily: { ...choice, model: dailyModel }, project: { ...choice, model: 'OverviewModel' } } },
         keyStatus: {}, teachingCapabilities: { quizTypes: quizTypesAvailable },
       };
       if (method === 'conversation.open') return structuredClone(saved.get(params.path?.slice(0, 1) ?? '') || null);
       if (method === 'conversation.get') return structuredClone(saved.get(params.id!));
       if (method === 'conversation.draft') { saved.get(params.id!)!.draft = params.draft!; return {}; }
+      if (method === 'index') return { projectId: 'project', files: 2, symbols: 2, warnings: [], skipped: 0, durationMs: 1, truncated: false, mapPath: '' };
+      if (method === 'memory.list') return { items: [], hasMore: false };
+      if (method === 'project.summarize') {
+        summaryRoot = params.root!;
+        summaryModel = params.choice!.model;
+        summaryEvent = event;
+        requestId = id;
+        return new Promise(resolve => {
+          summaryResolve = resolve;
+          const selected = { ...choice, model: summaryModel };
+          event?.({ type: 'approvalRequired', id, data: { requestId: id, choice: selected, quote: {
+            ...selected, estimatedInputTokens: 100, maxOutputTokens: 100, estimatedMaxCost: 0.03974652000000001, currency: 'USD', note: '', requiresConfirmation: true, mustConfirm: forceSummaryConfirmation,
+          } } });
+        });
+      }
+      if (method === 'approve' && summaryResolve) {
+        summaryEvent?.({ type: 'text', id: requestId, data: { delta: '# Project overview' } });
+        summaryResolve({ status: 'completed', frameworkPath: 'fixture/项目知识框架.md' });
+        summaryResolve = undefined;
+        return {};
+      }
+      if (method === 'cancel' && summaryResolve) {
+        summaryResolve({ status: 'cancelled' }); summaryResolve = undefined; return {};
+      }
       if (method === 'approve') { assert.equal(params.requestId, requestId); approvedCount++; return {}; }
       if (method === 'cancel') {
         assert.equal(params.requestId, requestId, '取消只发给原本的请求');
@@ -182,7 +228,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
             const selected = { ...choice, model: params.choice!.model! };
             const approval = { type: 'approvalRequired', id, data: { requestId: id, choice: selected, quote: {
               ...selected, model: mismatchedQuote ? 'UnexpectedModel' : selected.model,
-              estimatedInputTokens: 100, maxOutputTokens: 100, estimatedMaxCost: null, currency: null, note: 'Fake quote', requiresConfirmation: true,
+              estimatedInputTokens: 100, maxOutputTokens: 100, estimatedMaxCost: null, currency: null, note: 'Fake quote', requiresConfirmation: true, mustConfirm: forceQuoteConfirmation,
             } } };
             event?.(approval);
             if (duplicateApproval) event?.(approval);
@@ -210,18 +256,19 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   } finally {
     delete globals[hook];
   }
-  const mockContext = () => ({ globalStorageUri: uris(root), extensionUri: uris(root), extensionPath: root, subscriptions: [] });
+  const workspaceValues = new Map<string, unknown>();
+  const workspaceState = { get: (key: string) => workspaceValues.get(key), update: async (key: string, value: unknown) => { workspaceValues.set(key, value); } };
+  const mockContext = () => ({ workspaceState, globalStorageUri: uris(root), extensionUri: uris(root), extensionPath: root, subscriptions: [] });
   const start = () => {
     bundle.exports.activate(mockContext());
-    resolveView(view);
+    void commands.get('codeReader.open')!();
     onMessage({ type: 'ready' });
   };
   const messages = (path: string, count: number) => viewState?.file?.path === path && viewState.conversation?.turns.length === count;
   start();
   await until(() => messages('a.ts', 1));
   await commands.get('codeReader.moveToRight')!();
-  assert.deepEqual(nativeCommands.at(-1), { name: 'workbench.action.moveFocusedView', args: ['codeReader.reader'] },
-    '位置选择只针对代码伴读，不操作Claude或其他视图');
+  assert.ok(nativeCommands.every(item => !item.name.startsWith('workbench.action.move')), '独立阅读页不移动原生聊天或其他视图');
   onMessage({ type: 'draft', key: viewState?.key, draft: 'Unsent A draft', edit: 1 });
   const request = commands.get('codeReader.explainSelection')!();
   await until(() => Boolean(finish));
@@ -289,7 +336,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   assert.equal(modalCount, 0, '默认点击即提交，不再二次弹窗');
   assert.equal(approvedCount, 1, '重复报价事件不能重复提交');
   assert.match(viewState?.requestInfo ?? '', /DailyModel/);
-  assert.match(viewState?.requestInfo ?? '', /预计费用上限/);
+  assert.match(viewState?.requestInfo ?? '', /参考费用估算/);
   onMessage({ type: 'grade', key: viewState?.key, id: 'a-first', answer: 'answer' });
   await until(() => approvedCount === 2);
   finishGrade(); await until(() => !viewState?.active);
@@ -317,6 +364,13 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   a.document.getText = () => snapshot;
   assert.equal(approvedCount, 3, '直接发送仍核对源码是否变化');
   assert.match(viewState?.error ?? '', /代码已变化/);
+  changeSnapshot = false;
+  forceQuoteConfirmation = true;
+  const previousModals = modalCount;
+  await commands.get('codeReader.explainSelection')!();
+  assert.equal(modalCount, previousModals + 1, '费用未知模式即使关闭日常确认也必须弹窗');
+  assert.equal(approvedCount, 3, '取消未知费用确认不能发送');
+  forceQuoteConfirmation = false;
   await bundle.exports.deactivate();
   quizTypesAvailable = false;
   start();
@@ -325,6 +379,55 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   await commands.get('codeReader.explainSelection')!();
   assert.match(viewState?.error ?? '', /后台仍是旧版本/);
   assert.equal(calls.filter(method => method === 'explain').length, explanationsBefore, '旧后台不能静默忽略题型后继续收费生成');
+  // 管理器更改默认角色后，发送前读取的新配置必须生效。
+  dailyModel = 'ChangedDaily';
+  onMessage({ type: 'refreshSettings' });
+  await until(() => viewState?.choice.model === 'ChangedDaily');
+  onMessage({ type: 'choice', choice: { provider: 'api', route: 'custom', model: 'alternate' } });
+  await until(() => viewState?.choice.model === 'alternate');
+  await bundle.exports.deactivate();
+  start();
+  await until(() => viewState?.choice.model === 'alternate');
+  assert.equal(viewState?.choice.provider, 'api', '重开后恢复本项目选择的非默认 API 模型');
+  const secondRoot = join(root, 'second-project');
+  await mkdir(secondRoot);
+  vscode.workspace.getWorkspaceFolder = (uri?: { fsPath: string }) => ({ uri: uris(uri?.fsPath.startsWith(secondRoot) ? secondRoot : root) });
+  const originalBPath = b.document.uri.fsPath;
+  b.document.uri = uris(join(secondRoot, 'b.ts'));
+  await writeFile(b.document.uri.fsPath, snapshot);
+  await vscode.window.showTextDocument(b.document);
+  await until(() => viewState?.root === secondRoot);
+  assert.equal(viewState?.choice.model, 'ChangedDaily', '新项目使用管理器日常角色');
+  await vscode.window.showTextDocument(a.document);
+  await until(() => viewState?.root === root);
+  assert.equal(viewState?.choice.model, 'alternate', '返回原项目恢复该项目的模型');
+  b.document.uri = uris(originalBPath);
+  const beforeProjectModals = modalCount;
+  acceptModal = false;
+  await commands.get('codeReader.createProjectMemory')!();
+  assert.equal(modalCount, beforeProjectModals, '关闭确认时，点击项目创建直接提交');
+  assert.match(viewState?.summary?.quoteInfo ?? '', /0\.0397465 USD/, '页面保留报价且去除浮点尾数');
+  assert.equal(viewState?.summary?.body, '# Project overview');
+  onMessage({ type: 'confirmationPreference', enabled: true });
+  await until(() => viewState?.confirmBeforeSend === true);
+  const cancelledMemory = commands.get('codeReader.createProjectMemory')!();
+  await cancelledMemory;
+  assert.equal(viewState?.summary?.status, '已取消创建。');
+  acceptModal = true;
+  await commands.get('codeReader.createProjectMemory')!();
+  assert.equal(summaryRoot, root);
+  assert.equal(summaryModel, 'OverviewModel', '创建项目记忆使用项目角色，不受日常模型切换影响');
+  assert.equal(viewState?.summary?.body, '# Project overview');
+  assert.equal(viewState?.summary?.frameworkPath, 'fixture/项目知识框架.md');
+  assert.equal(viewState?.summary?.running, false);
+  assert.equal(modalCount, beforeProjectModals + 2, '开启确认后项目创建仍可取消或确认');
+  onMessage({ type: 'confirmationPreference', enabled: false });
+  await until(() => viewState?.confirmBeforeSend === false);
+  forceSummaryConfirmation = true;
+  acceptModal = false;
+  await commands.get('codeReader.createProjectMemory')!();
+  assert.equal(modalCount, beforeProjectModals + 3, '未知费用的项目创建仍强制确认');
+  assert.equal(viewState?.summary?.status, '已取消创建。');
   await bundle.exports.deactivate();
 });
 

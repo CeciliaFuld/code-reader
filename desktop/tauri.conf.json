@@ -1,6 +1,6 @@
 {
   "productName": "Code Reader Manager",
-  "version": "0.2.9",
+  "version": "0.2.12",
   "identifier": "local.code-reader.manager",
   "build": {
     "frontendDist": "web"

@@ -1,16 +1,14 @@
 
 import { renderMarkdown } from './markdown';
-import { choiceLabel, defaultTeaching, pricedModel, pricedModels, isChineseWorkBuddyModel } from './protocol';
-import type { Choice, Config, PanelState, PanelTurn, ProjectPolicy, QoderManual, RequestUsage, Route, RouteConfig, Tab, TeachingOptions } from './protocol';
+import { choiceLabel, defaultTeaching, pricedModel, pricedModels, isChineseWorkBuddyModel, thinkingLabel } from './protocol';
+import type { Choice, PanelState, PanelTurn, QoderManual, RequestUsage, Tab, TeachingOptions } from './protocol';
 
 declare function acquireVsCodeApi(): { postMessage(message: object): void };
 const vscode = acquireVsCodeApi();
-const tabs: Tab[] = ['read', 'history', 'usage', 'settings'];
-const routes: Route[] = ['official', 'relay'];
+const tabs: Tab[] = ['read', 'history', 'usage', 'settings', 'project'];
 const provider = element<HTMLSelectElement>('provider');
 const model = element<HTMLSelectElement>('model');
 const question = element<HTMLTextAreaElement>('question');
-const settingsForm = element<HTMLFormElement>('settings-form');
 const teachingForm = element<HTMLFormElement>('teaching-form');
 const log = element('scroll');
 const turns = element('turns');
@@ -111,8 +109,8 @@ function paint(view: PanelState) {
   const previousAnchor = previousFirst?.getBoundingClientRect().top;
   const stick = log.scrollHeight - log.clientHeight - log.scrollTop < 48;
   state = view;
-  text('project', view.root.split(/[\\/]/).filter(Boolean).at(-1) || '未打开项目');
-  element('project').title = view.root;
+  text('project-name', view.root.split(/[\\/]/).filter(Boolean).at(-1) || '未打开项目');
+  element('project-name').title = view.root;
   text('file', view.file?.path || '代码伴读');
   element('file').title = view.file?.path || '';
   status('conversation-title', view.conversation ? '当前对话 · ' + view.conversation.title : '');
@@ -125,6 +123,7 @@ function paint(view: PanelState) {
   if (reconnect.textContent !== reconnectText) reconnect.textContent = reconnectText;
   status('status', view.status);
   element<HTMLInputElement>('confirm-before-send').checked = view.confirmBeforeSend === true;
+  element<HTMLInputElement>('confirm-before-summary').checked = view.confirmBeforeSend === true;
   status('request-info-text', view.requestInfo || '');
   display('request-info', Boolean(view.requestInfo));
   text('reference-location', view.reference ? `正在查看引用 ${view.reference.path}:${view.reference.startLine}` : '');
@@ -155,6 +154,7 @@ function paint(view: PanelState) {
   } else if (view.tab === 'history') paintHistory(view);
   else if (view.tab === 'settings') paintSettings(view);
   else if (view.tab === 'usage') paintUsage(view);
+  else if (view.tab === 'project') paintProject(view);
 }
 
 function paintActive(view: PanelState) {
@@ -168,6 +168,7 @@ function paintActive(view: PanelState) {
   actionButton('archive').disabled = view.changing === true || sameFile;
   const disabled = view.busy || Boolean(active);
   actionButton('index').disabled = disabled;
+  actionButton('createProjectMemory').disabled = disabled;
   element<HTMLButtonElement>('ask-button').disabled = disabled || !view.choice.model || !view.file || Boolean(view.loading || view.changing || view.reference);
   for (const item of Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode]'))) {
     item.disabled = element<HTMLButtonElement>('ask-button').disabled;
@@ -193,13 +194,15 @@ function paintComposer(view: PanelState, switched: boolean) {
   if (changed('services', services)) provider.replaceChildren(...services.map(([value, name]) => new Option(name, value)));
   provider.value = channel;
   modelOptions(channel, view.choice.model, view);
-  text('selected-model', [choiceLabel(view.choice, view.settings?.config.connections), view.choice.model].filter(Boolean).join(' · '));
+  const thinking = thinkingLabel(view.settings?.config, view.choice);
+  text('selected-model', [choiceLabel(view.choice, view.settings?.config.connections), view.choice.model, thinking].filter(Boolean).join(' · '));
   actionButton('models').hidden = false;
   const pricingMessage = channel === 'qoder' || view.choice.model ? '' :
     channel.startsWith('workbuddy:') ? '请选择一个中国厂商模型。' :
     channel.startsWith('api:') ? '请在管理器的 AI 连接中设置模型和输入、输出单价。' :
-      '请在侧栏设置中填写模型和输入、输出单价。';
+      '请在管理器的 AI 连接中保存模型、价格和密钥，然后同步配置。';
   status('models-warning', channel === 'qoder' ? view.models?.warnings.join('\n') || '' : pricingMessage);
+  display('model-setup', !view.choice.model);
   const teaching = { ...defaultTeaching, ...view.conversation?.teaching };
   if (changed('teaching', [view.key, view.conversation?.id, teaching])) {
     field(teachingForm, 'syntax').value = teaching.syntax;
@@ -396,23 +399,18 @@ function paintHistory(view: PanelState) {
 }
 
 function paintSettings(view: PanelState) {
-  const settings = view.settings;
-  element<HTMLFieldSetElement>('settings-fields').disabled = !settings || view.busy;
-  display('policy-field', Boolean(view.root));
-  if (!settings || !changed('settings-values', [settings, view.root, view.projectPolicy])) return;
-  const { config, keyStatus } = settings;
-  for (const name of ['qoderPath', 'qoderRegion', 'qoderModel', 'dailyLimit', 'monthlyLimit', 'maxOutputTokens'] as const) {
-    field(settingsForm, name).value = String(config[name] ?? '');
-  }
-  field(settingsForm, 'policy').value = view.projectPolicy || 'normal';
-  for (const route of routes) {
-    for (const name of ['baseUrl', 'model', 'currency', 'inputPerMillion', 'outputPerMillion'] as const) {
-      field(settingsForm, `${route}-${name}`).value = String(config.routes[route][name] ?? '');
-    }
-    text(`${route}-key`, keyStatus[route] ? '已配置' : '未配置');
-    const clear = document.querySelector<HTMLButtonElement>(`[data-clear-secret="${route}"]`);
-    if (clear) clear.disabled = !keyStatus[route];
-  }
+  const policy = { normal: '允许已配置的通道', officialOnly: '仅官方通道', localOnly: '只在本地处理' };
+  text('settings-summary', `当前日常模型：${choiceLabel(view.choice, view.settings?.config.connections)} · ${view.choice.model || '尚未选择'}\n项目访问策略：${policy[view.projectPolicy || 'normal']}`);
+}
+
+function paintProject(view: PanelState) {
+  const summary = view.summary;
+  text('summary-project', summary ? `创建目标：${summary.root}` : view.root);
+  text('summary-status', summary?.status || '点击上方“项目总览记忆库创建”开始。');
+  text('summary-path', summary?.frameworkPath || '');
+  text('summary-price', summary?.quoteInfo || '');
+  actionButton('cancelSummary').hidden = !summary?.running;
+  if (changed('summary-body', summary?.body)) element('summary-body').innerHTML = renderMarkdown(summary?.body || '');
 }
 
 function paintUsage(view: PanelState) {
@@ -495,6 +493,9 @@ model.addEventListener('change', pickChoice);
 element<HTMLInputElement>('confirm-before-send').addEventListener('change', event => {
   post('confirmationPreference', { enabled: (event.currentTarget as HTMLInputElement).checked });
 });
+element<HTMLInputElement>('confirm-before-summary').addEventListener('change', event => {
+  post('confirmationPreference', { enabled: (event.currentTarget as HTMLInputElement).checked });
+});
 question.addEventListener('input', () => {
   draftEdit++;
   post('draft', { draft: question.value, edit: draftEdit });
@@ -533,25 +534,6 @@ element<HTMLFormElement>('manual-form').addEventListener('submit', event => {
   post('usage', { manual });
 });
 
-settingsForm.addEventListener('submit', event => {
-  event.preventDefault();
-  if (!state?.settings) return;
-  const form = new FormData(settingsForm);
-  const raw = (name: string) => String(form.get(name) || '').trim();
-  const route = (name: Route): RouteConfig => ({
-    baseUrl: raw(`${name}-baseUrl`), model: raw(`${name}-model`), currency: raw(`${name}-currency`),
-    inputPerMillion: number(form.get(`${name}-inputPerMillion`)), outputPerMillion: number(form.get(`${name}-outputPerMillion`)),
-  });
-  const config: Config = {
-    qoderPath: raw('qoderPath'), qoderRegion: raw('qoderRegion'), qoderModel: raw('qoderModel'),
-    routes: { official: route('official'), relay: route('relay') },
-    dailyLimit: number(form.get('dailyLimit')), monthlyLimit: number(form.get('monthlyLimit')),
-    maxOutputTokens: Number(form.get('maxOutputTokens')),
-    projectPolicies: state.root ? { [state.root]: raw('policy') as ProjectPolicy } : {},
-  };
-  post('settings', { config, root: state.root });
-});
-
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
   const link = event.target.closest('a');
@@ -563,15 +545,12 @@ document.addEventListener('click', event => {
   }
   const button = event.target.closest('button');
   if (!button) return;
-  const { tab, action, mode, secret, test, clearSecret } = button.dataset;
+  const { tab, action, mode } = button.dataset;
   if (tab) post('tab', { tab });
   if (mode) post('explain', { mode });
   if (action === 'refreshUsage') post('usage', { refresh: true });
   else if (action === 'cancel') post(action, { id: state?.active?.id });
   else if (action) post(action);
-  if (secret) post('secret', { route: secret });
-  if (clearSecret) post('clearSecret', { route: clearSecret });
-  if (test) post('testConnection', { route: test });
 });
 
 

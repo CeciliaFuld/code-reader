@@ -508,9 +508,19 @@ async function connections(turn) {
     const protocol = select(Object.entries(protocolNames), record.protocol);
     const base = input(record.baseUrl, { placeholder: 'https://api.example.com/v1' });
     const model = input(record.model, { placeholder: '服务商提供的模型名称' });
-    const inputRate = input(record.inputPerMillion, { type: 'number', step: 'any', min: 0 });
-    const outputRate = input(record.outputPerMillion, { type: 'number', step: 'any', min: 0 });
+    const prices = node('div', { class: 'stack' });
+    const rows = [];
+    const addModel = (id = '', price = {}) => {
+      const entry = { model: input(id), input: input(price.inputPerMillion, { type: 'number', min: 0, step: 'any' }), output: input(price.outputPerMillion, { type: 'number', min: 0, step: 'any' }) };
+      const form = row(field('模型 ID', entry.model), field('输入/百万 tokens', entry.input), field('输出/百万 tokens', entry.output), button('移除模型', () => { rows.splice(rows.indexOf(entry), 1); form.remove(); }));
+      rows.push(entry); prices.append(form);
+    };
+    const configured = { ...(record.modelPrices ?? {}) };
+    if (record.model && !configured[record.model]) configured[record.model] = { inputPerMillion: record.inputPerMillion, outputPerMillion: record.outputPerMillion };
+    for (const [id, price] of Object.entries(configured)) addModel(id, price);
+    if (!rows.length) addModel();
     const currency = input(record.currency ?? 'USD', { maxlength: 12 });
+    const unknown = input('', { type: 'checkbox' }); unknown.checked = record.allowUnknownPricing ?? false;
     const legacyMaxTokens = input('', { type: 'checkbox' });
     const omitStreamOptions = input('', { type: 'checkbox' });
     legacyMaxTokens.checked = record.legacyMaxTokens ?? false;
@@ -520,18 +530,26 @@ async function connections(turn) {
     compatible.hidden = protocol.value !== 'chatCompletions';
     protocol.addEventListener('change', () => { compatible.hidden = protocol.value !== 'chatCompletions'; });
     editor.append(
-      node('div', { class: 'field-grid' }, field('连接名称', name), field('API 协议', protocol), field('服务地址', base), field('模型', model),
-        field('每百万输入令牌费率', inputRate), field('每百万输出令牌费率', outputRate), field('结算币种', currency)),
+      node('div', { class: 'field-grid' }, field('连接名称', name), field('API 协议', protocol), field('服务地址', base), field('默认模型', model), field('结算币种', currency)),
+      prices, actions(button('添加模型价格', () => addModel())),
+      node('label', { class: 'inline' }, unknown, '按倍率收费 / 费用未知：每次发送前确认，金额预算不可核算'),
+      muted('每个模型分别填写单价；空白价格不会按免费处理。保存连接保留现有项目/日常角色，角色切换在上方单独保存。'),
       compatible,
       actions(button('保存连接', async () => {
+        const records = rows.map(entry => [entry.model.value.trim(), { inputPerMillion: entry.input.value === '' ? null : Number(entry.input.value), outputPerMillion: entry.output.value === '' ? null : Number(entry.output.value) }]).filter(([id]) => id);
+        if (new Set(records.map(([id]) => id)).size !== records.length) throw new Error('同一连接内的模型 ID 不能重复。');
+        const modelPrices = Object.fromEntries(records);
+        if (!Object.hasOwn(modelPrices, model.value.trim())) throw new Error('请为默认模型添加价格条目。');
         const saved = {
           id: record.id || crypto.randomUUID(),
           name: name.value.trim(),
           protocol: protocol.value,
           baseUrl: base.value.trim(),
           model: model.value.trim(),
-          inputPerMillion: inputRate.value === '' ? null : Number(inputRate.value),
-          outputPerMillion: outputRate.value === '' ? null : Number(outputRate.value),
+          allowUnknownPricing: unknown.checked,
+          models: [...new Set([...(record.models ?? []), ...Object.keys(modelPrices)])], modelPrices,
+          inputPerMillion: modelPrices[model.value.trim()].inputPerMillion,
+          outputPerMillion: modelPrices[model.value.trim()].outputPerMillion,
           currency: currency.value.trim(),
           legacyMaxTokens: protocol.value === 'chatCompletions' && legacyMaxTokens.checked,
           omitStreamOptions: protocol.value === 'chatCompletions' && omitStreamOptions.checked
@@ -541,10 +559,6 @@ async function connections(turn) {
           const index = latest.connections.findIndex(candidate => candidate.id === saved.id);
           if (index === -1) latest.connections.push(saved);
           else latest.connections[index] = saved;
-          for (const role of ['project', 'daily']) {
-            const choice = latest.roleBindings[role];
-            if (choice?.provider === 'api' && choice.route === saved.id) choice.model = saved.model;
-          }
         });
         editing = saved.id;
         render();
@@ -569,6 +583,8 @@ async function connections(turn) {
     const settings = draft.routes[route];
     const base = input(settings.baseUrl, { readonly: route === 'official' });
     const currency = input(settings.currency || 'USD', { maxlength: 3 });
+    const unknown = input('', { type: 'checkbox' }); unknown.checked = settings.allowUnknownPricing ?? false;
+    const thinking = select([['none', '关闭思考 · 直接回答'], ['low', '低强度'], ['high', '高强度'], ['max', '最高强度']], settings.thinkingEffort || 'none');
     const defaultModel = input(settings.model, { placeholder: '未单独绑定时使用的模型 ID' });
     const prices = node('div', { class: 'stack' });
     const rows = [];
@@ -584,7 +600,9 @@ async function connections(turn) {
     return node('article', { class: 'stack' },
       node('h3', {}, route === 'official' ? 'DeepSeek 官方 · 一份密钥，多个模型' : 'DeepSeek 中转'),
       row(field('服务地址', base), field('币种', currency)),
-      field('默认模型 ID', defaultModel), prices,
+      row(field('默认模型 ID', defaultModel), field('模型思考强度', thinking)),
+      muted('思考和正文共用回答长度；高/最高强度建议在“生成与费用”中增加回答长度，避免只思考未形成正文。'), prices,
+      route === 'relay' && node('label', { class: 'inline' }, unknown, '按倍率收费 / 费用未知：每次发送前确认，金额预算不可核算'),
       actions(button('添加模型', () => addModel()), button('读取模型目录并添加待定价项', async () => {
         const test = await rpc('connection.test', { route });
         modelCatalog[route] = test.models ?? [];
@@ -598,7 +616,7 @@ async function connections(turn) {
         currency.value = 'USD';
         if (!defaultModel.value) defaultModel.value = 'deepseek-flash';
       })),
-      route === 'official' && muted('参考配置核对于2026-12-02，采用官方高峰、输入未命中缓存的美元单价作保守估算，可自行修改。实际费用受时段、缓存等影响，以官方账单为准。不会自动查询账户或产生模型调用。'),
+      route === 'official' && muted('参考配置核对于2026-12-06，采用官方高峰、输入未命中缓存的美元单价作保守估算，可自行修改。实际费用受时段、缓存等影响，以官方账单为准。不会自动查询账户或产生模型调用。'),
       button('保存地址、模型与价格', async () => {
         const records = rows.map(entry => [entry.model.value.trim(), { inputPerMillion: entry.input.value === '' ? null : Number(entry.input.value), outputPerMillion: entry.output.value === '' ? null : Number(entry.output.value) }]).filter(([model]) => model);
         if (new Set(records.map(([model]) => model)).size !== records.length) throw new Error('同一连接内的模型 ID 不能重复。');
@@ -606,7 +624,7 @@ async function connections(turn) {
         const model = defaultModel.value.trim() || records[0]?.[0] || '';
         if (model && !Object.hasOwn(modelPrices, model)) throw new Error('请先为默认模型添加对应的价格条目。');
         await saveConfig(latest => {
-          latest.routes[route] = { ...latest.routes[route], baseUrl: base.value.trim(), currency: currency.value.trim(), model, modelPrices, inputPerMillion: modelPrices[model]?.inputPerMillion ?? null, outputPerMillion: modelPrices[model]?.outputPerMillion ?? null };
+          latest.routes[route] = { ...latest.routes[route], baseUrl: base.value.trim(), currency: currency.value.trim(), model, modelPrices, thinkingEffort: thinking.value, allowUnknownPricing: route === 'relay' && unknown.checked, inputPerMillion: modelPrices[model]?.inputPerMillion ?? null, outputPerMillion: modelPrices[model]?.outputPerMillion ?? null };
         });
         render();
       }, { primary: true }),
@@ -649,10 +667,25 @@ async function connections(turn) {
     const qoder = input(draft.qoderPath);
     const qoderModel = input(draft.qoderModel);
     const qoderRegion = select([['cn', '中国区'], ['international', '国际区']], draft.qoderRegion);
+    const outputTokens = input(draft.maxOutputTokens ?? 30000, { type: 'number', min: 1, max: 65536, step: 1 });
+    const dailyBudget = input(draft.dailyLimit, { type: 'number', min: 0, step: 'any', placeholder: '留空：不限制金额' });
+    const monthlyBudget = input(draft.monthlyLimit, { type: 'number', min: 0, step: 'any', placeholder: '留空：不限制金额' });
     const imported = node('div', { class: 'fields' });
     const transfer = node('textarea', { rows: 6, spellcheck: 'false', placeholder: '粘贴 OpenCode 配置文本' });
     body.replaceChildren(
       roleSection,
+      section('生成与费用',
+        row(field('回答长度上限（tokens）', outputTokens), field('每日金额预算（可选）', dailyBudget), field('每月金额预算（可选）', monthlyBudget)),
+        muted('金额预算留空即不限制金额。回答长度控制文本与思考的长度，不是金额限制；报价仅供参考，未用满的 tokens 不会按上限收取。'),
+        actions(button('保存生成设置', async () => {
+          const maxOutputTokens = Number(outputTokens.value);
+          if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 65536) throw new Error('回答长度须为 1 到 65536 的整数。');
+          await saveConfig(latest => { latest.maxOutputTokens = maxOutputTokens; latest.dailyLimit = dailyBudget.value === '' ? null : Number(dailyBudget.value); latest.monthlyLimit = monthlyBudget.value === '' ? null : Number(monthlyBudget.value); });
+          render();
+        }), button('不限制金额', async () => {
+          await saveConfig(latest => { latest.dailyLimit = null; latest.monthlyLimit = null; });
+          render();
+        }))),
       section('API 连接',
         draft.connections.length === 0 && muted('暂无自定义连接。'),
         draft.connections.map(record => node('article', {},

@@ -2,7 +2,7 @@ use super::{
     estimate_cost,
     http_stream::{self, Sse},
     request_failure, route_config, secret, valid_model, ApiProtocol, ChatMessage, ConnectionStatus,
-    ProviderChoice, ProviderConfig, ProviderEvent, Usage, MAX_FRAME_BYTES,
+    ProviderChoice, ProviderConfig, ProviderEvent, ThinkingEffort, Usage, MAX_FRAME_BYTES,
 };
 use anyhow::{ensure, Result};
 use futures_util::StreamExt;
@@ -161,6 +161,24 @@ pub(super) async fn test_connection(
     })
 }
 
+fn request_payload(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str, messages: &[ChatMessage]) -> Result<serde_json::Value> {
+    let settings = route_config(config, &choice.route)?;
+    // 上游默认开启 high 思考，会与正文共享 max_tokens；旧 1800 额度曾全部耗在思考中。
+    // 显式使用用户的思考开关，默认直接回答，避免上游默认值悄悄改变伴读行为。
+    let mut payload = json!({
+        "model": choice.model,
+        "messages": super::chat_messages(prompt, messages),
+        "max_tokens": config.max_output_tokens,
+        "thinking": {"type": if settings.thinking_effort == ThinkingEffort::None { "disabled" } else { "enabled" }},
+        "reasoning_effort": settings.thinking_effort,
+        "stream": true
+    });
+    if !settings.omit_stream_options {
+        payload["stream_options"] = json!({"include_usage": true});
+    }
+    Ok(payload)
+}
+
 pub(super) async fn run(
     config: &ProviderConfig,
     choice: &ProviderChoice,
@@ -173,15 +191,7 @@ pub(super) async fn run(
     let settings = route_config(config, route)?;
     let url = endpoint(route, &settings.base_url, "chat/completions")?;
     let key = secret(route)?.ok_or_else(|| anyhow::anyhow!("DeepSeek {route} 尚未保存密钥"))?;
-    let mut payload = json!({
-        "model": choice.model,
-        "messages": super::chat_messages(prompt, messages),
-        "max_tokens": config.max_output_tokens,
-        "stream": true
-    });
-    if !settings.omit_stream_options {
-        payload["stream_options"] = json!({"include_usage": true});
-    }
+    let payload = request_payload(config, choice, prompt, messages)?;
     let request = http_stream::client()?
         .post(url)
         .bearer_auth(key)
@@ -204,6 +214,30 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_and_relay_explicitly_control_thinking_and_answer_length() {
+        let mut config = ProviderConfig::default();
+        for route in ["official", "relay"] {
+            let choice = ProviderChoice { provider: "deepseek".into(), route: route.into(), model: "deepseek-flash".into() };
+            let body = request_payload(&config, &choice, "Explain", &[]).unwrap();
+            assert_eq!(body["thinking"]["type"], "disabled");
+            assert_eq!(body["max_tokens"], 30000);
+            assert_eq!(body["stream_options"]["include_usage"], true);
+        }
+        config.routes.official.thinking_effort = ThinkingEffort::Max;
+        config.max_output_tokens = 32768;
+        let choice = ProviderChoice { provider: "deepseek".into(), route: "official".into(), model: "deepseek-v4-pro".into() };
+        let body = request_payload(&config, &choice, "Plan", &[]).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["max_tokens"], 32768);
+        assert!(config.daily_limit.is_none() && config.monthly_limit.is_none());
+        for (effort, expected) in [(ThinkingEffort::Low, "low"), (ThinkingEffort::High, "high")] {
+            config.routes.official.thinking_effort = effort;
+            assert_eq!(request_payload(&config, &choice, "Plan", &[]).unwrap()["reasoning_effort"], expected);
+        }
+    }
 
     #[tokio::test]
     async fn opening_catalog_preserves_saved_route_models_without_authentication() {

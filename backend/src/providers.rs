@@ -50,7 +50,7 @@ impl Default for ProviderConfig {
             project_policies: HashMap::new(),
             daily_limit: None,
             monthly_limit: None,
-            max_output_tokens: 1800,
+            max_output_tokens: 30000,
         }
     }
 }
@@ -85,12 +85,16 @@ impl ApiProtocol {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ApiConnection {
+    pub allow_unknown_pricing: bool,
     pub id: String,
     pub name: String,
     pub protocol: ApiProtocol,
     pub base_url: String,
     pub model: String,
     pub models: Vec<String>,
+    // 一个连接可以按模型分别定价；扩展与管理器都用 modelPrices 判断哪些模型可选。
+    // 缺了这段映射，保存设置时会静默丢掉这些单价，已选模型就再也报不出价。
+    pub model_prices: HashMap<String, ModelPrice>,
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
     pub currency: String,
@@ -101,7 +105,7 @@ pub struct ApiConnection {
 impl ApiConnection {
     fn catalog_models(&self) -> Vec<String> {
         let mut models = vec![self.model.clone()];
-        for model in &self.models {
+        for model in self.models.iter().chain(self.model_prices.keys()) {
             if !models.contains(model) {
                 models.push(model.clone());
             }
@@ -140,6 +144,8 @@ impl Default for Routes {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RouteConfig {
+    pub thinking_effort: ThinkingEffort,
+    pub allow_unknown_pricing: bool,
     pub base_url: String,
     pub model: String,
     pub input_per_million: Option<f64>,
@@ -148,6 +154,16 @@ pub struct RouteConfig {
     pub model_prices: HashMap<String, ModelPrice>,
     // Some OpenAI-compatible servers reject stream_options and only return text.
     pub omit_stream_options: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    #[default]
+    None,
+    Low,
+    High,
+    Max,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -182,6 +198,7 @@ pub struct Quote {
     pub estimated_max_cost: Option<f64>,
     pub currency: Option<String>,
     pub requires_confirmation: bool,
+    pub must_confirm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     pub note: String,
@@ -364,6 +381,53 @@ fn validate_choice(config: &ProviderConfig, choice: &ProviderChoice) -> Result<(
     Ok(())
 }
 
+/// 单次请求的校验：只检查本次真正会用到的通道、连接、模型和预算。
+/// 保存配置与启动时仍用 validate_config 检查整份配置；但如果把整份检查搬到发送路径上，
+/// 别处一条过期设置（例如旧角色指向已删除的连接）就会让本次本来有效的选择也无法使用。
+fn validate_request(config: &ProviderConfig, choice: &ProviderChoice) -> Result<()> {
+    ensure!(
+        (1..=65536).contains(&config.max_output_tokens),
+        "最大输出须在 1 到 65536 tokens 之间"
+    );
+    for limit in [config.daily_limit, config.monthly_limit]
+        .into_iter()
+        .flatten()
+    {
+        ensure!(
+            limit.is_finite() && limit >= 0.0,
+            "费用上限必须是非负有限数字"
+        );
+    }
+    validate_choice(config, choice)?;
+    match choice.provider.as_str() {
+        // 区域决定实际调用的官方/国内入口，非法值不能被当成国际版继续发送。
+        "qoder" => {
+            ensure!(
+                matches!(config.qoder_region.as_str(), "international" | "cn"),
+                "未知的 Qoder 区域"
+            );
+        }
+        "deepseek" => {
+            let route = route_config(config, &choice.route)?;
+            validate_pricing(
+                route.input_per_million,
+                route.output_per_million,
+                &route.currency,
+            )?;
+        }
+        "api" => {
+            let connection = connection(config, &choice.route)?;
+            validate_pricing(
+                connection.input_per_million,
+                connection.output_per_million,
+                &connection.currency,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &ProviderConfig) -> Result<()> {
     ensure!(
         matches!(config.qoder_region.as_str(), "international" | "cn"),
@@ -371,8 +435,8 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
     );
     ensure!(valid_model(&config.qoder_model), "Qoder 模型名称无效");
     ensure!(
-        (1..=8192).contains(&config.max_output_tokens),
-        "最大输出须在 1 到 8192 tokens 之间"
+        (1..=65536).contains(&config.max_output_tokens),
+        "最大输出须在 1 到 65536 tokens 之间"
     );
     for limit in [config.daily_limit, config.monthly_limit]
         .into_iter()
@@ -435,6 +499,15 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
             connection.output_per_million,
             &connection.currency,
         )?;
+        // 连接内每个模型的价格与通道价格同一套规则，避免存进无法估算或无法显示的条目。
+        for (model, price) in &connection.model_prices {
+            ensure!(valid_model(model), "API 模型名称无效");
+            validate_pricing(
+                price.input_per_million,
+                price.output_per_million,
+                &connection.currency,
+            )?;
+        }
     }
     for choice in [&config.role_bindings.project, &config.role_bindings.daily]
         .into_iter()
@@ -460,11 +533,11 @@ pub fn validate_project_policy(
 }
 
 pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> Result<Quote> {
-    validate_config(config)?;
-    validate_choice(config, choice)?;
+    validate_request(config, choice)?;
     ensure!(
         choice.provider != "workbuddy" || workbuddy::is_chinese_model(&choice.model),
-        "WorkBuddy 当前仅保留中国厂商模型，请重新选择模型"
+        "WorkBuddy 当前只保留中国厂商模型，已保存的 {} 不在其中，请求未发送；请在管理器中改选保留的模型并重新保存角色，不会自动替换成别的模型",
+        choice.model
     );
     let input = prompt.len() as u64 + 32;
     let output = config.max_output_tokens;
@@ -481,10 +554,15 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
             destination = Some(
                 deepseek::endpoint(&choice.route, &route.base_url, "chat/completions")?.to_string(),
             );
-            let Some(estimated) = estimate_cost(route, &choice.model, input, u64::from(output))
-            else {
-                bail!("请先为所选 DeepSeek 通道配置一致的模型映射、输入/输出单价和币种，再申请付费请求");
-            };
+            let allow_unknown = choice.route == "relay" && route.allow_unknown_pricing
+                && (choice.model == route.model || route.model_prices.contains_key(&choice.model));
+            let estimated = quote_cost(
+                deepseek_prices(route, &choice.model),
+                input,
+                u64::from(output),
+                allow_unknown,
+            )
+            .map_err(|gap| anyhow::anyhow!(deepseek_gap_message(choice, gap)))?;
             let destination_label = if choice.route == "relay" {
                 "第三方中转"
             } else {
@@ -492,7 +570,7 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
             };
             let note = format!("代码将发送到{destination_label}（{}）。用输入字节数估算 tokens，按未命中缓存与最大输出计算，实际结算以通道计费为准。",destination.as_deref().unwrap_or(""));
             let currency = (!route.currency.is_empty()).then(|| route.currency.clone());
-            (Some(estimated), currency, note)
+            (estimated, currency, note)
         }
         "api" => {
             let connection = connection(config, &choice.route)?;
@@ -501,17 +579,27 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
                 "Responses API 的最大输出须至少为 16 tokens"
             );
             let endpoint = api::endpoint(connection)?.to_string();
-            let Some(estimated) =
-                estimate_api_cost(connection, &choice.model, input, u64::from(output))
-            else {
-                bail!("请先为所选 API 连接配置一致的模型映射、输入/输出单价和币种，再申请付费请求");
-            };
+            let allow_unknown = connection.allow_unknown_pricing
+                && connection.catalog_models().contains(&choice.model);
+            let estimated = quote_cost(
+                api_prices(connection, &choice.model),
+                input,
+                u64::from(output),
+                allow_unknown,
+            )
+            .map_err(|gap| anyhow::anyhow!(api_gap_message(choice, connection, gap)))?;
             let note = format!("代码将发送到 {}（{endpoint}）。用输入字节数估算 tokens，按配置单价和最大输出估算，实际结算以服务商计费为准。", connection.name);
             destination = Some(endpoint);
-            (Some(estimated), Some(connection.currency.clone()), note)
+            (estimated, Some(connection.currency.clone()), note)
         }
         _ => unreachable!("choice validated"),
     };
+    let must_confirm = estimated_max_cost.is_none() && matches!(choice.provider.as_str(), "deepseek" | "api");
+    ensure!(!must_confirm || (config.daily_limit.is_none() && config.monthly_limit.is_none()),
+        "当前通道按倍率收费且费用未知，无法核算已设置的金额预算；请补齐模型单价，或在管理器取消金额预算后再发送");
+    let note = if must_confirm {
+        format!("{note} 已启用按倍率/未知费用模式：无法预估金额，必须逐次确认；实际账单以服务商为准，本地未核算费用保留为未知。")
+    } else { note };
     Ok(Quote {
         provider: choice.provider.clone(),
         route: choice.route.clone(),
@@ -521,25 +609,159 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
         estimated_max_cost,
         currency,
         requires_confirmation: true,
+        must_confirm,
         destination,
         note,
     })
 }
 
-fn estimate_cost(route: &RouteConfig, model: &str, input: u64, output: u64) -> Option<f64> {
-    if route.currency.is_empty() {
-        return None;
+/// 无法估算价格时的具体缺口。报价拒绝必须说清缺哪一项，
+/// 否则用户只能看到“配置不一致”，不知道该改模型、价格还是币种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriceGap {
+    Currency,
+    Model,
+    InputPrice,
+    OutputPrice,
+    Invalid,
+}
+
+/// 取该通道/模型实际生效的单价对；目录里的模型 ID 不会自动带价格。
+fn priced_pair(
+    currency: &str,
+    found: Option<(Option<f64>, Option<f64>)>,
+) -> std::result::Result<(f64, f64), PriceGap> {
+    if currency.is_empty() {
+        return Err(PriceGap::Currency);
     }
-    let (input_price, output_price) = if let Some(price) = route.model_prices.get(model) {
-        (price.input_per_million?, price.output_per_million?)
+    let (input, output) = found.ok_or(PriceGap::Model)?;
+    for value in [input, output].into_iter().flatten() {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PriceGap::Invalid);
+        }
+    }
+    match (input, output) {
+        (Some(input), Some(output)) => Ok((input, output)),
+        (None, _) => Err(PriceGap::InputPrice),
+        (_, None) => Err(PriceGap::OutputPrice),
+    }
+}
+
+fn deepseek_prices(
+    route: &RouteConfig,
+    model: &str,
+) -> std::result::Result<(f64, f64), PriceGap> {
+    let found = if let Some(price) = route.model_prices.get(model) {
+        Some((price.input_per_million, price.output_per_million))
     } else if model == route.model {
-        (route.input_per_million?, route.output_per_million?)
+        Some((route.input_per_million, route.output_per_million))
     } else {
-        return None;
+        None
     };
+    priced_pair(&route.currency, found)
+}
+
+fn api_prices(
+    connection: &ApiConnection,
+    model: &str,
+) -> std::result::Result<(f64, f64), PriceGap> {
+    // 与扩展/管理器的可选模型算法同口径：模型自己的单价优先，连接默认模型用连接级单价。
+    let found = if let Some(price) = connection.model_prices.get(model) {
+        Some((price.input_per_million, price.output_per_million))
+    } else if model == connection.model {
+        Some((connection.input_per_million, connection.output_per_million))
+    } else {
+        None
+    };
+    priced_pair(&connection.currency, found)
+}
+
+fn priced_cost(
+    prices: std::result::Result<(f64, f64), PriceGap>,
+    input: u64,
+    output: u64,
+) -> std::result::Result<f64, PriceGap> {
+    let (input_price, output_price) = prices?;
     let cost =
         (input as f64 / 1_000_000.0) * input_price + (output as f64 / 1_000_000.0) * output_price;
-    cost.is_finite().then_some(cost)
+    if cost.is_finite() {
+        Ok(cost)
+    } else {
+        Err(PriceGap::Invalid)
+    }
+}
+
+fn quote_cost(
+    prices: std::result::Result<(f64, f64), PriceGap>,
+    input: u64,
+    output: u64,
+    allow_unknown: bool,
+) -> std::result::Result<Option<f64>, PriceGap> {
+    match priced_cost(prices, input, output) {
+        Ok(cost) => Ok(Some(cost)),
+        // 只对显式启用的已配置模型放行缺价；非法数字仍是配置错误。
+        Err(gap) if allow_unknown && gap != PriceGap::Invalid => Ok(None),
+        Err(gap) => Err(gap),
+    }
+}
+
+fn deepseek_gap_message(choice: &ProviderChoice, gap: PriceGap) -> String {
+    let label = if choice.route == "relay" {
+        "DeepSeek 中转"
+    } else {
+        "DeepSeek 官方"
+    };
+    let model = &choice.model;
+    match gap {
+        PriceGap::Currency => format!(
+            "{label}还没有可用币种，费用无法估算，请求未发送：请在管理器中为该通道选择币种（如 USD 或 CNY）并保存。币种空白不等于免费。"
+        ),
+        PriceGap::Model => format!(
+            "{label}没有为模型 {model} 配置价格，请求未发送：请在管理器的该通道中为 {model} 填写每百万 tokens 的输入/输出单价并保存，或把该通道的默认模型设为 {model} 后填写通道单价。读取模型目录不会自动补价格。"
+        ),
+        PriceGap::InputPrice => format!(
+            "{label}的模型 {model} 缺少输入单价，请求未发送：请补齐每百万 tokens 的输入单价并保存。"
+        ),
+        PriceGap::OutputPrice => format!(
+            "{label}的模型 {model} 缺少输出单价，请求未发送：请补齐每百万 tokens 的输出单价并保存。"
+        ),
+        PriceGap::Invalid => format!(
+            "{label}的模型 {model} 单价不是有效的非负数字，请求未发送：请重新填写单价并保存。"
+        ),
+    }
+}
+
+fn api_gap_message(
+    choice: &ProviderChoice,
+    connection: &ApiConnection,
+    gap: PriceGap,
+) -> String {
+    let name = &connection.name;
+    match gap {
+        PriceGap::Currency => format!(
+            "API 连接「{name}」还没有可用币种，费用无法估算，请求未发送：请为该连接选择币种并保存。"
+        ),
+        PriceGap::Model => format!(
+            "API 连接「{name}」没有为模型 {} 配置价格，请求未发送：请在该连接的模型价格里为 {} 填写每百万 tokens 的输入/输出单价并保存，或把连接的模型设为 {} 后填写连接单价。不会自动换用别的模型。",
+            choice.model, choice.model, choice.model
+        ),
+        // 连接的单价只对应连接自身的模型，提示里用该模型名，避免让用户去改一个不存在的“模型映射”。
+        PriceGap::InputPrice => format!(
+            "API 连接「{name}」的模型 {} 缺少输入单价，请求未发送：请补齐每百万 tokens 的输入单价并保存。",
+            choice.model
+        ),
+        PriceGap::OutputPrice => format!(
+            "API 连接「{name}」的模型 {} 缺少输出单价，请求未发送：请补齐每百万 tokens 的输出单价并保存。",
+            choice.model
+        ),
+        PriceGap::Invalid => format!(
+            "API 连接「{name}」的单价不是有效的非负数字，请求未发送：请重新填写单价并保存。"
+        ),
+    }
+}
+
+fn estimate_cost(route: &RouteConfig, model: &str, input: u64, output: u64) -> Option<f64> {
+    priced_cost(deepseek_prices(route, model), input, output).ok()
 }
 
 fn estimate_api_cost(
@@ -548,12 +770,7 @@ fn estimate_api_cost(
     input: u64,
     output: u64,
 ) -> Option<f64> {
-    if model != connection.model || connection.currency.is_empty() {
-        return None;
-    }
-    let cost = (input as f64 / 1_000_000.0) * connection.input_per_million?
-        + (output as f64 / 1_000_000.0) * connection.output_per_million?;
-    cost.is_finite().then_some(cost)
+    priced_cost(api_prices(connection, model), input, output).ok()
 }
 
 pub async fn run(
@@ -1003,4 +1220,182 @@ mod tests {
         choice.route = "official".into();
         assert!(validate_project_policy(&config, "root", &choice).is_err());
     }
+
+    #[test]
+    fn a_stale_role_or_unused_route_does_not_block_an_otherwise_priced_choice() {
+        let mut config = ProviderConfig::default();
+        config.routes.official.model = "deepseek-v4-pro".into();
+        config.routes.official.input_per_million = Some(1.32);
+        config.routes.official.output_per_million = Some(3.96);
+        // 旧角色指向已删除的连接；中转地址也不是合法的 HTTPS 目的地。
+        config.role_bindings.daily = Some(ProviderChoice {
+            provider: "api".into(),
+            route: "removed-connection".into(),
+            model: "old-model".into(),
+        });
+        config.routes.relay.base_url = "http://relay.example".into();
+        // 保存配置与启动时仍旧拒绝这份有问题的配置。
+        assert!(validate_config(&config).is_err());
+        // 但本次真正要发送的选择本身是完整的，不能被别处的历史问题拖住。
+        let choice = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-v4-pro".into(),
+        };
+        let priced = quote(&config, &choice, "同一段代码").unwrap();
+        assert!(priced.estimated_max_cost.is_some());
+        assert_eq!(
+            priced.destination.as_deref(),
+            Some("https://api.deepseek.com/chat/completions")
+        );
+        // 本次真要用到的通道自己有问题时仍然拒绝，校验没有被整体放松。
+        let relay = ProviderChoice {
+            route: "relay".into(),
+            model: "deepseek-v4.1-flash".into(),
+            ..choice.clone()
+        };
+        assert!(quote(&config, &relay, "同一段代码").is_err());
+    }
+
+    #[test]
+    fn price_gaps_name_the_channel_the_model_and_the_missing_field() {
+        let mut config = ProviderConfig::default();
+        let choice = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-v4-pro".into(),
+        };
+        // 目录里能选到模型 ID，但通道还没有价格：提示必须点名模型和补救办法。
+        let message = quote(&config, &choice, "示例").unwrap_err().to_string();
+        assert!(message.contains("DeepSeek 官方"), "{message}");
+        assert!(message.contains("deepseek-v4-pro"), "{message}");
+        assert!(message.contains("读取模型目录不会自动补价格"), "{message}");
+        // 缺输出单价和缺币种要分开说，不能合并成“配置不一致”。
+        config.routes.official.model_prices.insert(
+            "deepseek-v4-pro".into(),
+            ModelPrice {
+                input_per_million: Some(1.0),
+                output_per_million: None,
+            },
+        );
+        let message = quote(&config, &choice, "示例").unwrap_err().to_string();
+        assert!(message.contains("输出单价"), "{message}");
+        config.routes.official.currency = String::new();
+        let message = quote(&config, &choice, "示例").unwrap_err().to_string();
+        assert!(message.contains("币种"), "{message}");
+        // 补齐后同一选择可以报价：被拒的是价格缺口，不是选择本身失效。
+        config.routes.official.currency = "USD".into();
+        config.routes.official.model_prices.insert(
+            "deepseek-v4-pro".into(),
+            ModelPrice {
+                input_per_million: Some(1.0),
+                output_per_million: Some(2.0),
+            },
+        );
+        assert!(quote(&config, &choice, "示例")
+            .unwrap()
+            .estimated_max_cost
+            .is_some());
+    }
+
+    #[test]
+    fn api_choice_outside_the_priced_model_names_the_model_to_price() {
+        let mut config = ProviderConfig::default();
+        config.connections.push(ApiConnection {
+            id: "gateway".into(),
+            name: "Gateway".into(),
+            protocol: ApiProtocol::ChatCompletions,
+            base_url: "https://gateway.example/v1/".into(),
+            model: "primary-model".into(),
+            models: vec!["secondary-model".into()],
+            input_per_million: Some(1.0),
+            output_per_million: Some(2.0),
+            currency: "USD".into(),
+            ..ApiConnection::default()
+        });
+        let secondary = ProviderChoice {
+            provider: "api".into(),
+            route: "gateway".into(),
+            model: "secondary-model".into(),
+        };
+        // 目录里出现了这个模型，但连接还没给它定价：提示必须点名模型并说明去哪里补。
+        let message = quote(&config, &secondary, "示例").unwrap_err().to_string();
+        assert!(message.contains("Gateway"), "{message}");
+        assert!(message.contains("secondary-model"), "{message}");
+        // 不再让用户去找一个 API 连接根本没有的“模型映射”表。
+        assert!(!message.contains("模型映射"), "{message}");
+        // 给该模型单独定价后就与 DeepSeek 通道同口径：按它自己的单价报价。
+        config.connections[0].model_prices.insert(
+            "secondary-model".into(),
+            ModelPrice {
+                input_per_million: Some(3.0),
+                output_per_million: Some(4.0),
+            },
+        );
+        let priced = quote(&config, &secondary, "示例").unwrap();
+        let expected = (priced.estimated_input_tokens as f64 / 1_000_000.0) * 3.0
+            + (f64::from(priced.max_output_tokens) / 1_000_000.0) * 4.0;
+        assert!((priced.estimated_max_cost.unwrap() - expected).abs() < 1e-9);
+        // 未定价的第三个模型仍然只允许默认模型，不会借用别的模型的单价。
+        let unknown = ProviderChoice {
+            model: "unpriced-model".into(),
+            ..secondary
+        };
+        assert!(quote(&config, &unknown, "示例").is_err());
+    }
+
+    #[test]
+    fn api_per_model_prices_survive_saving_settings() {
+        // 扩展与管理器把 API 的每模型单价写在 connections[].modelPrices 里；
+        // 后端若没有对应字段，保存时会静默丢掉，已选模型下次就报不出价。
+        let config: ProviderConfig = serde_json::from_str(
+            r#"{"connections":[{"id":"gateway","name":"Gateway","protocol":"chatCompletions",
+                "baseUrl":"https://gateway.example/v1","model":"primary","models":["secondary"],
+                "inputPerMillion":1.0,"outputPerMillion":2.0,"currency":"USD",
+                "modelPrices":{"secondary":{"inputPerMillion":3.0,"outputPerMillion":4.0}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.connections[0]
+                .model_prices
+                .get("secondary")
+                .and_then(|price| price.input_per_million),
+            Some(3.0)
+        );
+        let restored: ProviderConfig =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(restored.connections[0].model_prices.len(), 1);
+        assert_eq!(
+            restored.connections[0].catalog_models(),
+            vec!["primary".to_owned(), "secondary".to_owned()]
+        );
+        let choice = ProviderChoice {
+            provider: "api".into(),
+            route: "gateway".into(),
+            model: "secondary".into(),
+        };
+        assert!(quote(&restored, &choice, "示例")
+            .unwrap()
+            .estimated_max_cost
+            .is_some());
+    }
+    #[test]
+    fn unknown_relay_pricing_requires_opt_in_confirmation_and_no_money_budget() {
+        let mut config = ProviderConfig::default();
+        config.routes.relay.base_url = "https://relay.example/v1".into();
+        config.routes.relay.model = "relay-model".into();
+        let choice = ProviderChoice { provider: "deepseek".into(), route: "relay".into(), model: "relay-model".into() };
+        assert!(quote(&config, &choice, "demo").is_err());
+        config.routes.relay.allow_unknown_pricing = true;
+        let result = quote(&config, &choice, "demo").unwrap();
+        assert!(result.estimated_max_cost.is_none());
+        assert!(result.must_confirm);
+        assert!(result.note.contains("未知"));
+        config.daily_limit = Some(1.0);
+        assert!(quote(&config, &choice, "demo").unwrap_err().to_string().contains("金额预算"));
+        config.daily_limit = None;
+        let unlisted = ProviderChoice { model: "not-configured".into(), ..choice };
+        assert!(quote(&config, &unlisted, "demo").is_err());
+    }
+
 }

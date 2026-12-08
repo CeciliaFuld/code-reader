@@ -55,6 +55,7 @@ export interface Quote {
   estimatedMaxCost: number | null;
   currency: string | null;
   requiresConfirmation: boolean;
+  mustConfirm?: boolean;
   note: string;
 }
 export interface ApprovalRequired { requestId: string; quote: Quote; choice: Choice }
@@ -136,6 +137,8 @@ export interface ConversationSummary extends FileTarget {
 export interface ConversationList { items: ConversationSummary[]; hasMore: boolean }
 
 export interface RouteConfig {
+  thinkingEffort?: 'none' | 'low' | 'high' | 'max';
+  allowUnknownPricing?: boolean;
   baseUrl: string;
   model: string;
   inputPerMillion: number | null;
@@ -145,6 +148,7 @@ export interface RouteConfig {
   modelPrices?: Record<string, { inputPerMillion: number | null; outputPerMillion: number | null }>;
 }
 export interface ApiConnection extends RouteConfig {
+  models?: string[];
   id: string;
   name: string;
   protocol: 'chatCompletions' | 'responses' | 'anthropic';
@@ -166,16 +170,23 @@ export interface Config {
 export function pricedModels(config: Config | undefined, choice: Pick<Choice, 'provider' | 'route'>): string[] {
   const route = choice.provider === 'api' ? config?.connections?.find(item => item.id === choice.route) :
     config?.routes[choice.route as Route];
-  if (!route?.baseUrl || !route.currency) return [];
-  const mapped = choice.provider === 'deepseek' ? route.modelPrices ?? {} : {};
-  return [...new Set([route.model, ...Object.keys(mapped)])].filter(model => {
+  if (!route?.baseUrl || (!route.currency && !route.allowUnknownPricing)) return [];
+  const mapped = route.modelPrices ?? {};
+  const listed = choice.provider === 'api' ? (route as ApiConnection).models ?? [] : [];
+  return [...new Set([route.model, ...Object.keys(mapped), ...(route.allowUnknownPricing ? listed : [])])].filter(model => {
     const price = Object.hasOwn(mapped, model) ? mapped[model] : model === route.model ? route : undefined;
-    return Boolean(model && price && typeof price.inputPerMillion === 'number' && typeof price.outputPerMillion === 'number');
+    return Boolean(model && (route.allowUnknownPricing || price && typeof price.inputPerMillion === 'number' && typeof price.outputPerMillion === 'number'));
   });
 }
 export function pricedModel(config: Config | undefined, choice: Pick<Choice, 'provider' | 'route'> & { model?: string }): string {
   const models = pricedModels(config, choice);
   return choice.model ? models.includes(choice.model) ? choice.model : '' : models[0] || '';
+}
+
+export function thinkingLabel(config: Config | undefined, choice: Choice): string {
+  if (choice.provider !== 'deepseek') return '';
+  const effort = config?.routes[choice.route].thinkingEffort || 'none';
+  return { none: '关闭思考', low: '低强度思考', high: '高强度思考', max: '最高强度思考' }[effort];
 }
 
 export interface Settings { config: Config; keyStatus: Record<string, boolean>; teachingCapabilities?: { quizTypes: boolean } }
@@ -207,9 +218,18 @@ export interface Usage {
   };
 }
 
-export type Tab = 'read' | 'history' | 'usage' | 'settings';
+export type Tab = 'read' | 'history' | 'usage' | 'settings' | 'project';
+export interface ProjectSummary {
+  root: string;
+  body: string;
+  status: string;
+  running: boolean;
+  quoteInfo?: string;
+  frameworkPath?: string;
+}
 export interface PanelTurn extends HistoryItem { solution?: Reveal }
 export interface PanelState {
+  summary?: ProjectSummary;
   confirmBeforeSend?: boolean;
   requestInfo?: string;
   tab: Tab;

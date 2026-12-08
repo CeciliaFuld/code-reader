@@ -93,6 +93,15 @@ table { border-collapse: collapse; width: 100%; }
 .settings-form details > label:first-of-type { margin-top: 8px; }
 
 .sidebar-head { flex: none; padding: 11px 10px 0; }
+.brand-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.brand-row strong { color: var(--vscode-textLink-foreground); letter-spacing: .04em; }
+.launcher { padding: 16px; overflow: auto; }
+.launcher h2 { margin-top: 0; }
+.launcher button { width: 100%; padding: 8px; }
+.memory-create { width: 100%; margin: 8px 0 5px; padding: 8px 12px; font-weight: 600; }
+#settings-summary { white-space: pre-wrap; }
+#summary-body { margin-top: 16px; }
+#model-setup { margin-bottom: 8px; border: 1px solid var(--line); border-radius: 4px; }
 .file-head { min-width: 0; display: grid; gap: 2px; }
 .file-head > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-head h1 { font-size: 1.12em; font-weight: 650; margin: 0; }

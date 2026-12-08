@@ -7,7 +7,8 @@ use std::{sync::OnceLock, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+// 高强度思考可使用更长输出；旧两分钟超时会在正文出现前终止正常的长请求。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) fn client() -> Result<&'static Client> {
     static CLIENT: OnceLock<std::result::Result<Client, reqwest::Error>> = OnceLock::new();
@@ -85,6 +86,23 @@ pub(super) struct Sse {
     pub usage: Usage,
     anthropic_uncached: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    /// 上游给出的结束原因。只用来区分“输出长度额度耗尽/上下文超限/正常结束”，
+    /// 不改变何时算结束（仍以 [DONE]、message_stop、response.completed 为准）。
+    stop: StopReason,
+    /// 是否出现过推理/思考增量。只记一个布尔：推理文本既不保存、不进入 usage，也不会被组装成正文。
+    saw_reasoning: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StopReason {
+    /// 上游没有给出结束原因（部分兼容网关会省略）
+    #[default]
+    Unknown,
+    Normal,
+    /// 输出长度额度耗尽：Chat 的 finish_reason=length、Responses 的 max_output_tokens、Anthropic 的 max_tokens。
+    OutputLimit,
+    /// 输入超过模型上下文窗口（Anthropic 的 model_context_window_exceeded）。
+    ContextLimit,
 }
 
 impl Sse {
@@ -101,6 +119,8 @@ impl Sse {
             usage: Usage::default(),
             anthropic_uncached: None,
             cache_write_tokens: None,
+            stop: StopReason::Unknown,
+            saw_reasoning: false,
         }
     }
 
@@ -192,8 +212,15 @@ impl Sse {
             self.cache_write_tokens = count(usage, "/prompt_tokens_details/cache_write_tokens");
         }
         self.emit(string(value, "/choices/0/delta/content"), tx)?;
+        self.saw_reasoning |= ["/choices/0/delta/reasoning_content", "/choices/0/delta/reasoning"]
+            .into_iter()
+            .any(|pointer| string(value, pointer).is_some_and(|text| !text.is_empty()));
         match string(value, "/choices/0/finish_reason") {
-            Some("length") => length_status(tx),
+            Some("length") => {
+                self.stop = StopReason::OutputLimit;
+                length_status(tx);
+            }
+            Some("stop") => self.stop = StopReason::Normal,
             Some(
                 "content_filter" | "tool_calls" | "function_call" | "insufficient_system_resource",
             ) => {
@@ -207,6 +234,10 @@ impl Sse {
     fn responses(&mut self, value: &Value, tx: &UnboundedSender<ProviderEvent>) -> Result<()> {
         match string(value, "/type") {
             Some("response.output_text.delta") => self.emit(string(value, "/delta"), tx)?,
+            // 推理增量同样占用输出长度额度；只记标志，不保存也不转发其正文。
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                self.saw_reasoning = true;
+            }
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 if let Some(usage) = value.pointer("/response/usage") {
                     self.usage.input_tokens = token(usage, "input_tokens");
@@ -219,11 +250,15 @@ impl Sse {
                         count(usage, "/input_tokens_details/cache_write_tokens");
                 }
                 match string(value, "/type") {
-                    Some("response.completed") => self.done = true,
+                    Some("response.completed") => {
+                        self.stop = StopReason::Normal;
+                        self.done = true;
+                    }
                     Some("response.incomplete")
                         if string(value, "/response/incomplete_details/reason")
                             == Some("max_output_tokens") =>
                     {
+                        self.stop = StopReason::OutputLimit;
                         length_status(tx);
                         self.done = true;
                     }
@@ -259,14 +294,27 @@ impl Sse {
             });
         }
         match string(value, "/type") {
-            Some("content_block_start") if string(value, "/content_block/type") == Some("text") => {
-                self.emit(string(value, "/content_block/text"), tx)?;
-            }
-            Some("content_block_delta") if string(value, "/delta/type") == Some("text_delta") => {
-                self.emit(string(value, "/delta/text"), tx)?;
-            }
+            Some("content_block_start") => match string(value, "/content_block/type") {
+                Some("text") => self.emit(string(value, "/content_block/text"), tx)?,
+                // thinking 块同样消耗输出长度额度；只记标志，不保存也不转发块内容。
+                Some("thinking" | "redacted_thinking") => self.saw_reasoning = true,
+                _ => {}
+            },
+            Some("content_block_delta") => match string(value, "/delta/type") {
+                Some("text_delta") => self.emit(string(value, "/delta/text"), tx)?,
+                Some("thinking_delta" | "signature_delta") => self.saw_reasoning = true,
+                _ => {}
+            },
             Some("message_delta") => match string(value, "/delta/stop_reason") {
-                Some("max_tokens" | "model_context_window_exceeded") => length_status(tx),
+                Some("max_tokens") => {
+                    self.stop = StopReason::OutputLimit;
+                    length_status(tx);
+                }
+                Some("model_context_window_exceeded") => {
+                    self.stop = StopReason::ContextLimit;
+                    context_status(tx);
+                }
+                Some("end_turn" | "stop_sequence") => self.stop = StopReason::Normal,
                 Some("refusal" | "tool_use" | "pause_turn") => bail!("Anthropic 未能完成文本讲解"),
                 _ => {}
             },
@@ -299,8 +347,39 @@ impl Sse {
             self.dispatch(tx)?;
         }
         ensure!(self.done, "{} 流在结束标记前断开", self.label);
-        ensure!(self.text_bytes > 0, "{} 没有返回可显示的正文", self.label);
+        if self.text_bytes == 0 {
+            bail!("{}", self.empty_body_message());
+        }
         Ok(())
+    }
+
+    /// 结束却没有正文时按结束原因给可照做的提示。
+    /// 只用“是否出现过推理”这一个布尔区分原因；推理原文从不保存，也不会被当成正文。
+    fn empty_body_message(&self) -> String {
+        let label = self.label;
+        match (self.stop, self.saw_reasoning) {
+            (StopReason::OutputLimit, true) => format!(
+                "{label} 把输出长度额度用在了思考上：达到输出上限时没有任何正文。请调高最大输出（maxOutputTokens），或在管理器降低思考强度、缩小选区后重试；思考内容不会作为回答显示。"
+            ),
+            (StopReason::OutputLimit, false) => format!(
+                "{label} 达到输出上限但没有返回正文。请调高最大输出（maxOutputTokens）后重试，或改用其他模型。"
+            ),
+            (StopReason::ContextLimit, _) => format!(
+                "{label} 的输入超出模型上下文窗口，没有返回正文。请缩小选区，或减少携带的对话与记忆后重试。"
+            ),
+            (StopReason::Normal, true) => format!(
+                "{label} 正常结束，但只返回了思考内容，没有正文；思考内容不会作为回答显示。请在管理器关闭或降低思考强度，或把问题拆小后重试。"
+            ),
+            (StopReason::Normal, false) => format!(
+                "{label} 正常结束，但没有返回任何文本内容。请换用其他模型或稍后重试。"
+            ),
+            (StopReason::Unknown, true) => format!(
+                "{label} 没有给出结束原因，且只返回了思考内容，没有正文。请调高最大输出（maxOutputTokens）或改用其他模型后重试；思考内容不会作为回答显示。"
+            ),
+            (StopReason::Unknown, false) => format!(
+                "{label} 没有给出结束原因，也没有返回任何文本内容。请换用其他模型或稍后重试。"
+            ),
+        }
     }
 }
 
@@ -323,6 +402,13 @@ fn subtract(total: Option<u64>, hit: Option<u64>) -> Option<u64> {
 fn length_status(tx: &UnboundedSender<ProviderEvent>) {
     let _ = tx.send(ProviderEvent::Status(
         "达到最大输出限制，回答可能不完整".into(),
+    ));
+}
+
+/// 上下文窗口溢出与“输出长度额度耗尽”不是一回事，提示不能共用同一句。
+fn context_status(tx: &UnboundedSender<ProviderEvent>) {
+    let _ = tx.send(ProviderEvent::Status(
+        "输入超出模型上下文窗口，回答可能不完整".into(),
     ));
 }
 
@@ -409,5 +495,121 @@ mod tests {
             .to_string()
             .find("private")
             .is_none());
+    }
+
+    /// 按 3 字节切块推送整段流，返回（解码器、可见正文、状态消息、结束错误）。
+    fn finish_fixture(
+        protocol: ApiProtocol,
+        fixture: &str,
+    ) -> (Sse, String, Vec<String>, Option<String>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut decoder = Sse::new(protocol, "DeepSeek");
+        for chunk in fixture.as_bytes().chunks(3) {
+            decoder.push(chunk, &tx).unwrap();
+        }
+        let error = decoder.finish(&tx).err().map(|error| error.to_string());
+        let (mut visible, mut statuses) = (String::new(), Vec::new());
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ProviderEvent::Text(text) => visible.push_str(&text),
+                ProviderEvent::Status(status) => statuses.push(status),
+            }
+        }
+        (decoder, visible, statuses, error)
+    }
+
+    #[test]
+    fn reasoning_only_reply_hits_output_limit_and_never_exposes_reasoning() {
+        // 官方 thinking 默认开启：推理占满输出长度额度、finish_reason=length、正文为空。
+        let (decoder, visible, statuses, error) = finish_fixture(
+            ApiProtocol::ChatCompletions,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"私密推理\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]"
+            ),
+        );
+        assert_eq!(visible, "");
+        let message = error.expect("正文为空必须报错");
+        assert!(message.contains("输出长度额度"), "{message}");
+        assert!(message.contains("maxOutputTokens"), "{message}");
+        assert!(!message.contains("私密推理"), "{message}");
+        assert!(!message.contains("没有返回可显示的正文"), "{message}");
+        assert!(statuses.iter().any(|status| status.contains("达到最大输出限制")));
+        assert_eq!(decoder.usage.output_tokens, None);
+    }
+
+    #[test]
+    fn truncated_reply_with_visible_text_still_completes_and_is_flagged() {
+        // 已有正文时达到上限只提示可能不完整，仍按成功结算。
+        let (decoder, visible, statuses, error) = finish_fixture(
+            ApiProtocol::ChatCompletions,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"前半段\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n",
+                "data: [DONE]"
+            ),
+        );
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(visible, "前半段");
+        assert!(statuses.iter().any(|status| status.contains("达到最大输出限制")));
+        assert_eq!(decoder.usage.input_tokens, Some(9));
+        assert_eq!(decoder.usage.output_tokens, Some(4));
+    }
+
+    #[test]
+    fn empty_reply_after_normal_finish_is_not_blamed_on_thinking() {
+        let (_, visible, _, error) = finish_fixture(
+            ApiProtocol::ChatCompletions,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]"
+            ),
+        );
+        assert_eq!(visible, "");
+        let message = error.expect("空回应必须报错");
+        assert!(message.contains("正常结束"), "{message}");
+        assert!(message.contains("没有返回任何文本"), "{message}");
+        assert!(!message.contains("思考"), "{message}");
+        assert!(!message.contains("输出上限"), "{message}");
+    }
+
+    #[test]
+    fn responses_incomplete_max_output_tokens_reuses_the_output_limit_wording() {
+        let (decoder, visible, _, error) = finish_fixture(
+            ApiProtocol::Responses,
+            concat!(
+                "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"私密推理\"}\n\n",
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n"
+            ),
+        );
+        assert_eq!(visible, "");
+        let message = error.expect("没有正文必须报错");
+        assert!(message.contains("输出长度额度"), "{message}");
+        assert!(!message.contains("私密推理"), "{message}");
+        // 结算读数仍然保留，不能因为没正文就丢掉用量。
+        assert_eq!(decoder.usage.input_tokens, Some(7));
+        assert_eq!(decoder.usage.output_tokens, Some(3));
+    }
+
+    #[test]
+    fn anthropic_thinking_only_max_tokens_reuses_the_output_limit_wording() {
+        let (decoder, visible, statuses, error) = finish_fixture(
+            ApiProtocol::Anthropic,
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"私密推理\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1800}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ),
+        );
+        assert_eq!(visible, "");
+        let message = error.expect("没有正文必须报错");
+        assert!(message.contains("输出长度额度"), "{message}");
+        assert!(!message.contains("私密推理"), "{message}");
+        assert!(statuses.iter().any(|status| status.contains("达到最大输出限制")));
+        assert_eq!(decoder.usage.input_tokens, Some(5));
+        assert_eq!(decoder.usage.output_tokens, Some(1800));
     }
 }

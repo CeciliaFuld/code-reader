@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { Uri, type Webview } from 'vscode';
-import type { Route } from './protocol';
 
 export function panelHtml(webview: Webview, root: Uri): string {
   const nonce = randomBytes(18).toString('base64');
@@ -18,8 +17,9 @@ export function panelHtml(webview: Webview, root: Uri): string {
 <body>
 
   <header class="sidebar-head">
+    <div class="brand-row"><strong>Code Reader</strong><button type="button" class="quiet" data-action="manager">打开管理器配置</button></div>
     <div class="file-head">
-      <span id="project" class="muted">未打开项目</span>
+      <span id="project-name" class="muted">未打开项目</span>
       <h1 id="file">代码伴读</h1>
       <span id="conversation-title" class="muted" hidden></span>
     </div>
@@ -27,11 +27,13 @@ export function panelHtml(webview: Webview, root: Uri): string {
       <button type="button" class="quiet" data-action="new">新对话</button>
       <button type="button" class="quiet" data-action="archive" hidden>归档</button>
     </div>
-    <nav aria-label="侧栏">
+    <button type="button" class="memory-create" data-action="createProjectMemory">项目总览记忆库创建</button>
+    <nav aria-label="阅读页">
       <button type="button" data-tab="read" aria-current="page">对话</button>
       <button type="button" data-tab="history">文件历史</button>
       <button type="button" data-tab="usage">费用</button>
-      <button type="button" data-tab="settings">设置</button>
+      <button type="button" data-tab="project">项目记忆</button>
+      <button type="button" data-tab="settings">配置与连接</button>
     </nav>
   </header>
   <section id="reference" class="notice" hidden>
@@ -60,6 +62,7 @@ export function panelHtml(webview: Webview, root: Uri): string {
         <details id="index-report" hidden><summary>项目索引</summary><p id="index-text"></p><ul id="index-warnings"></ul></details>
       </div>
       <footer id="composer" class="composer" hidden>
+        <div id="model-setup" class="notice" hidden><p>当前服务尚未准备好，请在管理器配置模型、价格和密钥。</p><button type="button" data-action="manager">打开管理器配置</button><button type="button" class="quiet" data-action="refreshSettings">同步配置</button></div>
         <form id="question-form">
           <label class="sr-only" for="question">向当前文件提问</label>
           <textarea id="question" rows="2" maxlength="3000" placeholder="向当前文件提问…" required></textarea>
@@ -69,7 +72,7 @@ export function panelHtml(webview: Webview, root: Uri): string {
             <button type="submit" id="ask-button">发送</button>
           </div>
         </form>
-        <details id="model-options"><summary>模型 <span id="selected-model" class="muted"></span></summary>
+        <details id="model-options" open><summary>模型 <span id="selected-model" class="muted"></span></summary>
           <div class="fields">
             <label>服务<select id="provider"></select></label>
             <label>模型<select id="model"></select></label>
@@ -116,32 +119,25 @@ export function panelHtml(webview: Webview, root: Uri): string {
       </details>
       <h2>本月账本</h2><div id="usage-ledger"></div>
     </section>
+    <section id="project" class="page" hidden>
+      <h2>项目总览记忆库</h2>
+      <p class="muted">创建项目用途、模块职责、入口数据流和建议阅读路线，使用管理器配置的项目梳理模型。点击创建即提交，报价显示在下方。</p>
+      <label class="check"><input id="confirm-before-summary" type="checkbox"> 每次发送前确认（讲解与项目创建共用）</label>
+      <p id="summary-project" class="muted"></p>
+      <p id="summary-status" role="status">点击上方“项目总览记忆库创建”开始。</p>
+      <p id="summary-price" class="muted request-info"></p>
+      <button type="button" class="secondary" data-action="cancelSummary" hidden>停止创建</button>
+      <p id="summary-path" class="muted"></p>
+      <div id="summary-body" class="markdown"></div>
+    </section>
     <section id="settings" class="page" hidden>
-      <form id="settings-form" class="settings-form">
-        <fieldset id="settings-fields" disabled>
-          <legend>服务配置</legend>
-          <div class="actions"><button type="button" class="secondary" data-action="manager">打开管理器</button><button type="button" class="quiet" data-action="index">重新索引项目</button></div>
-          <details open><summary>Qoder CLI</summary>
-            <label>程序路径<input name="qoderPath" type="text" placeholder="qodercli 或本机绝对路径"></label>
-            <div class="fields">
-              <label>区域<select name="qoderRegion"><option value="international">国际</option><option value="cn">中国大陆</option></select></label>
-              <label>默认模型<input name="qoderModel" type="text" required></label>
-            </div>
-          </details>
-          ${routeFields('official', 'DeepSeek 官方')}
-          ${routeFields('relay', 'DeepSeek 中转')}
-          <div class="fields">
-            <label>当日费用上限<input name="dailyLimit" type="number" min="0" step="any"></label>
-            <label>当月费用上限<input name="monthlyLimit" type="number" min="0" step="any"></label>
-            <label>最大输出 tokens<input name="maxOutputTokens" type="number" min="1" step="1" required></label>
-          </div>
-          <label id="policy-field">当前项目访问策略<select name="policy">
-            <option value="normal">允许已配置的通道</option><option value="officialOnly">仅官方通道</option><option value="localOnly">只在本地处理</option>
-          </select></label>
-          <p class="muted">费用上限应用于本地账本，实际消耗由服务方记录。每次提交前会在 VS Code 中显示报价。</p>
-          <button type="submit">保存设置</button>
-        </fieldset>
-      </form>
+      <h2>配置统一由管理器维护</h2>
+      <p>模型连接、API 密钥、单价、任务与模型分工、预算和项目访问策略，都在 Rust 桌面管理器设置。阅读页与管理器使用同一后台和记忆库。</p>
+      <div class="actions"><button type="button" data-action="manager">打开管理器配置</button><button type="button" class="secondary" data-action="refreshSettings">同步配置</button></div>
+      <p id="settings-summary" class="muted"></p>
+      <h2>项目索引</h2>
+      <p class="muted">项目切换后自动跟随当前文件。代码发生较大变化时可手动重新索引。</p>
+      <button type="button" class="secondary" data-action="index">重新索引项目</button>
     </section>
   </main>
   <script nonce="${nonce}" src="${js}"></script>
@@ -149,22 +145,18 @@ export function panelHtml(webview: Webview, root: Uri): string {
 </html>`;
 }
 
-function routeFields(route: Route, label: string) {
-  return `<details><summary>${label}</summary>
-    <label>服务地址<input name="${route}-baseUrl" type="url" placeholder="https://"></label>
-    <div class="fields">
-      <label>默认模型<input name="${route}-model" type="text"></label>
-      <label>币种<input name="${route}-currency" type="text" placeholder="USD 或 CNY" maxlength="10"></label>
-    </div>
-    <div class="fields">
-      <label>每百万输入 tokens 单价<input name="${route}-inputPerMillion" type="number" min="0" step="any"></label>
-      <label>每百万输出 tokens 单价<input name="${route}-outputPerMillion" type="number" min="0" step="any"></label>
-    </div>
-    <div class="actions">
-      <button type="button" class="secondary" data-secret="${route}">设置 API Key</button>
-      <button type="button" class="secondary" data-clear-secret="${route}" disabled>清除 API Key</button>
-      <span id="${route}-key" class="muted"></span>
-      <button type="button" class="secondary" data-test="${route}">测试已保存配置</button>
-    </div>
-  </details>`;
+export function launcherHtml(webview: Webview, root: Uri): string {
+  const nonce = randomBytes(18).toString('base64');
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${webview.cspSource}; base-uri 'none';">
+  <link rel="stylesheet" href="${webview.asWebviewUri(Uri.joinPath(root, 'media', 'panel.css'))}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Reader</title></head><body class="launcher">
+  <h2>Code Reader · 代码伴读</h2><p>在独立阅读页中解释代码、追问和查看项目记忆。</p>
+  <p><button id="open">打开独立阅读页 ↗</button></p>
+  <p><button id="memory">项目总览记忆库创建</button></p>
+  <p><button id="manager">打开管理器配置</button></p>
+  <script nonce="${nonce}">const api=acquireVsCodeApi();
+  for(const [id,type] of [['open','open'],['memory','createProjectMemory'],['manager','manager']]) document.getElementById(id).onclick=()=>api.postMessage({type});
+  </script></body></html>`;
 }

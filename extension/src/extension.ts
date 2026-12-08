@@ -3,12 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { Backend, type Connection } from './backend';
-import { panelHtml } from './panel';
-import { choiceLabel, defaultTeaching, messageOf, pricedModel, isChineseWorkBuddyModel } from './protocol';
+import { launcherHtml, panelHtml } from './panel';
+import { choiceLabel, defaultTeaching, messageOf, pricedModel, isChineseWorkBuddyModel, thinkingLabel } from './protocol';
 import type {
-  ApprovalRequired, Choice, Config, ContextPackage, Conversation, ConversationList, Done, FileTarget,
+  ApprovalRequired, Choice, ContextPackage, Conversation, ConversationList, Done, FileTarget,
   IndexReport, Models, PanelState, PanelTurn, QoderManual, Quiz, Reply, RequestUsage, Reveal, Route, Selection,
-  Settings, SourceRef, Tab, TeachingOptions, Usage,
+  Settings, SourceRef, Tab, TeachingOptions, Usage, ProjectSummary,
 } from './protocol';
 import { insideRoot, maxSnapshotBytes, sameRoot, snapshotHash, sourceFile, trackable } from './source';
 
@@ -28,6 +28,7 @@ export function activate(context: vscode.ExtensionContext) {
     moveToRight: () => reader.moveToRight(),
     settings: () => reader.open('settings'),
     indexProject: () => reader.index(),
+    createProjectMemory: () => reader.createProjectMemory(),
     manager: () => reader.openManager(),
   };
   for (const [name, run] of Object.entries(commands)) {
@@ -85,7 +86,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private readonly indexedHeads = new Map<string, string>();
   private readonly dialogs = new Map<string, Dialog>();
   private lastEditor = vscode.window.activeTextEditor;
-  private panel?: vscode.WebviewView;
+  private panel?: vscode.WebviewPanel;
   private panelReady = false;
   private root = '';
   private current?: Dialog;
@@ -98,6 +99,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private indexing = false;
   private reconnecting = false;
   private customChoice = false;
+  private summary?: ProjectSummary;
+  private summaryRequest?: { id: string; connection?: Connection; ending: boolean; approvalSeen: boolean };
   private state: Pick<PanelState, 'tab' | 'status' | 'error' | 'busy' | 'choice' | 'settings' | 'index' | 'models' | 'usage' | 'projectPolicy'> = {
     tab: 'read', status: '', error: '', busy: false,
     choice: { provider: 'qoder', route: 'official', model: 'Efficient' },
@@ -180,6 +183,18 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   }
 
   resolveWebviewView(view: vscode.WebviewView) {
+    // 活动栏只提供独立入口，避免旧安装中被移动到原生聊天容器后继续混排。
+    view.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
+    view.webview.html = launcherHtml(view.webview, this.context.extensionUri);
+    const listener = view.webview.onDidReceiveMessage(message => {
+      if (message?.type === 'open') void this.run(() => this.open(), true);
+      if (message?.type === 'createProjectMemory') void this.run(() => this.createProjectMemory(), true);
+      if (message?.type === 'manager') void this.run(() => this.openManager(), true);
+    });
+    view.onDidDispose(() => listener.dispose());
+  }
+
+  private mountPanel(view: vscode.WebviewPanel) {
     this.panel = view;
     this.panelReady = false;
     view.webview.options = {
@@ -199,8 +214,11 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         void this.run(() => this.receive(message));
       }
     });
-    const visibilityListener = view.onDidChangeVisibility(() => {
-      if (view.visible) void this.run(() => this.follow(undefined, true));
+    const visibilityListener = view.onDidChangeViewState(() => {
+      if (view.visible) void this.run(async () => {
+        await this.follow(undefined, true);
+        await this.loadSettings(true);
+      });
       else this.saveDraftSoon(this.current, 0);
     });
     view.onDidDispose(() => {
@@ -222,8 +240,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
 
   async moveToRight() {
     await this.open();
-    // VSCode 1.104 的稳定版需由用户选“新建辅助侧栏”，不启用实验 API 或改动其他视图。
-    await vscode.commands.executeCommand('workbench.action.moveFocusedView', viewId);
+    this.panel?.reveal(vscode.ViewColumn.Beside);
   }
 
 
@@ -262,8 +279,9 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   }
 
   private async showPanel() {
-    if (this.panel) this.panel.show(false);
-    else await vscode.commands.executeCommand(`${viewId}.focus`);
+    if (this.panel) this.panel.reveal(undefined, true);
+    else this.mountPanel(vscode.window.createWebviewPanel('codeReader.reading', 'Code Reader · 代码伴读',
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, { retainContextWhenHidden: true }));
   }
 
   private fileOf(uri?: vscode.Uri): FileTarget | undefined {
@@ -283,6 +301,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (dialog && (force || dialog !== previous || dialog.data === undefined)) {
       await this.lookup(dialog);
       if (this.current === dialog && this.state.tab === 'history') await this.loadHistory(dialog);
+      if (this.current === dialog && this.state.tab === 'project') await this.loadProjectMemory();
     }
   }
 
@@ -447,10 +466,10 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       await sourceFile(selection.root, selection.path);
       const connection = operation.connection = await this.backend.session();
       if (operation.ending) return;
-      await this.loadSettings();
+      await this.loadSettings(true);
       this.requireQuizTypes();
       const choice = this.state.choice;
-      if (!choice.model) throw new Error('请先选择模型。');
+      if (!choice.model) throw new Error('当前通道没有可用的已定价模型。请点击“打开管理器配置”，在 AI 连接中保存模型与价格，再返回选择模型。');
       await dialog.optionsWrite;
       if (dialog.changing) throw new Error('当前对话正在更新。');
       const conversation = await this.ensureConversation(dialog, connection);
@@ -543,6 +562,103 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       this.state.busy = false;
       this.scheduleRefresh();
     }
+  }
+
+  async createProjectMemory() {
+    this.assertIdle();
+    const folder = await this.pickFolder();
+    if (!folder) throw new Error('请先打开要创建记忆库的本地项目文件夹。');
+    this.assertIdle();
+    await this.loadSettings(true);
+    this.assertIdle();
+    const choice = this.state.settings?.config.roleBindings?.project;
+    if (!choice?.model) throw new Error('请先打开管理器，在“AI 连接 → 任务与模型分工”中保存项目梳理模型。');
+    this.useRoot(folder.uri.fsPath);
+    this.state.tab = 'project';
+    const request = this.summaryRequest = { id: randomUUID(), ending: false, approvalSeen: false } as NonNullable<Reader['summaryRequest']>;
+    const summary = this.summary = { root: folder.uri.fsPath, body: '', status: '正在建立索引并准备项目上下文…', running: true } as ProjectSummary;
+    this.state.busy = true;
+    this.paint();
+    let approvalError: unknown;
+    try {
+      await this.showPanel();
+      const connection = request.connection = await this.backend.session();
+      if (request.ending) return;
+      // 每次手动创建前更新静态索引；后台负责上下文预算、版本校验和保存。
+      await this.indexRoot(summary.root, this.gitRepository(folder.uri)?.state.HEAD?.commit, connection);
+      if (request.ending) return;
+      const done = await connection.call<Done & { frameworkPath?: string }>('project.summarize', { root: summary.root, choice }, event => {
+        if (event.type === 'text') summary.body += (event.data as { delta: string }).delta;
+        if (event.type === 'status') summary.status = (event.data as { message: string }).message;
+        if (event.type === 'approvalRequired' && !request.approvalSeen) {
+          request.approvalSeen = true;
+          void (async () => {
+            if (request.ending) { await connection.call('cancel', { requestId: request.id }); return; }
+            const approval = event.data as ApprovalRequired;
+            if (approval.choice.provider !== choice.provider || approval.choice.route !== choice.route || approval.choice.model !== choice.model ||
+                approval.quote.provider !== choice.provider || approval.quote.route !== choice.route || approval.quote.model !== choice.model) {
+              throw new Error('项目记忆库报价与所选模型不一致。');
+            }
+            const quote = approval.quote;
+            const cost = quote.estimatedMaxCost == null ? '未知，按服务商账单或积分记录' :
+              `${quote.estimatedMaxCost.toLocaleString('zh-CN', { maximumSignificantDigits: 6 })} ${quote.currency || ''}`.trim();
+            const thinking = thinkingLabel(this.state.settings?.config, choice);
+            summary.quoteInfo = `服务：${choiceLabel(choice, this.state.settings?.config.connections)}\n模型：${choice.model}${thinking ? '\n思考强度：' + thinking : ''}\n参考费用估算（按最大输出计算）：${cost}`;
+            this.paint();
+            // 点击创建已表达提交意图；与日常讲解共用确认开关，未知费用仍按报价要求确认。
+            if (this.confirmBeforeSend() || quote.mustConfirm) {
+              summary.status = '等待项目记忆库费用确认…';
+              this.paint();
+              const approved = await vscode.window.showWarningMessage('Code Reader · 创建项目总览记忆库', {
+                modal: true, detail: `项目：${summary.root}\n${summary.quoteInfo}\n\n将发送有界的项目地图、符号和代表性代码。完成后保存到共享记忆库与项目知识框架文件。`,
+              }, '确认创建');
+              if (request.ending) return;
+              if (approved !== '确认创建') { await this.cancelSummary(); return; }
+            }
+            if (request.ending) return;
+            summary.status = '正在生成项目总览…';
+            this.paint();
+            await connection.call('approve', { requestId: request.id });
+          })().catch(async error => {
+            approvalError = error;
+            await this.cancelSummary().catch(() => undefined);
+          });
+        }
+        this.paint();
+      }, request.id);
+      if (approvalError) throw approvalError;
+      if (done.saved === false) throw new Error('项目总览已生成，但共享记忆未能保存。正文保留在当前阅读页，请检查后台错误。');
+      summary.frameworkPath = done.frameworkPath;
+      summary.status = done.status === 'completed' ?
+        (done.frameworkPath ? '项目总览已保存到共享记忆库与知识框架文件。' : '项目总览已保存到共享记忆库，请在管理器查看。') :
+        done.status === 'cancelled' ? '已取消创建。' : '创建未完成，请检查模型配置和错误信息后重试。';
+    } catch (error) {
+      summary.status = '创建失败：' + messageOf(error);
+      throw error;
+    } finally {
+      summary.running = false;
+      if (request.ending && !approvalError) summary.status = '已取消创建。';
+      this.summaryRequest = undefined;
+      this.state.busy = false;
+      this.paint();
+      this.scheduleRefresh();
+    }
+  }
+
+  private async cancelSummary() {
+    const request = this.summaryRequest;
+    if (!request || request.ending) return;
+    request.ending = true;
+    if (request.approvalSeen) await request.connection?.call('cancel', { requestId: request.id });
+  }
+
+  private async loadProjectMemory() {
+    if (this.summary?.running || !this.root) return;
+    const root = this.root;
+    const result = await this.backend.call<{ items: Array<{ text: string; updated: string }> }>('memory.list', { root, path: '@project', limit: 1 });
+    if (this.root !== root || this.summary?.running) return;
+    const item = result.items[0];
+    this.summary = item ? { root, body: item.text, status: '已保存的项目总览 · ' + item.updated, running: false } : undefined;
   }
 
   private async indexRoot(root: string, head?: string, connection?: Connection) {
@@ -692,7 +808,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     const detail = [
       `服务 ${name}    模型 ${choice.model}`,
       `源码范围 ${turn.path}:${turn.startLine}–${turn.endLine}`,
-      `预计费用上限 ${cost}`,
+      `参考费用估算（按最大输出计算）${cost}`,
       `预计输入 ${quote.estimatedInputTokens} tokens，输出上限 ${quote.maxOutputTokens} tokens。`,
       disclosure, quote.note,
     ].filter(Boolean).join('\n\n');
@@ -700,7 +816,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     this.paint();
     if (operation.ending || this.operation !== operation) return;
     // 点击讲解/发送/获取反馈就是本次提交意图；只有用户主动开启时才二次确认。
-    if (this.confirmBeforeSend()) {
+    if (this.confirmBeforeSend() || quote.mustConfirm) {
       operation.status = '等待费用确认…';
       this.paint();
       const approve = '确认并提交';
@@ -932,66 +1048,15 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private async loadSettings(force = false) {
     if (this.state.settings && !force) return;
     return this.settingsLoad ??= (async () => {
+      const previousRole = this.state.settings?.config.roleBindings?.daily;
       const settings = this.state.settings = await this.backend.call<Settings>('settings.get');
+      if (previousRole && JSON.stringify(previousRole) !== JSON.stringify(settings.config.roleBindings?.daily)) this.customChoice = false;
       if (!this.customChoice) this.state.choice = settings.config.roleBindings?.daily ||
         { provider: 'qoder', route: 'official', model: settings.config.qoderModel };
       this.updatePolicy();
       this.reconcileChoice();
       this.paint();
     })().finally(() => { this.settingsLoad = undefined; });
-  }
-
-  private async saveSettings(config: Config, root: string) {
-    this.assertIdle();
-    const previous = (await this.backend.call<Settings>('settings.get')).config;
-    const { qoderPath, qoderRegion, qoderModel, routes, dailyLimit, monthlyLimit, maxOutputTokens } = config;
-    const projectPolicies = Object.fromEntries(Object.entries(previous.projectPolicies).filter(([path]) => !sameRoot(path, root)));
-    const policy = config.projectPolicies[root];
-    if (root && (policy === 'normal' || policy === 'officialOnly' || policy === 'localOnly')) projectPolicies[root] = policy;
-    const updateRoute = (route: Route) => {
-      const { baseUrl, model, inputPerMillion, outputPerMillion, currency } = routes[route];
-      const modelPrices = { ...previous.routes[route].modelPrices };
-      if (model) modelPrices[model] = { inputPerMillion, outputPerMillion };
-      return { ...previous.routes[route], baseUrl, model, inputPerMillion, outputPerMillion, currency, modelPrices };
-    };
-    await this.backend.call('settings.set', { config: {
-      ...previous, qoderPath, qoderRegion, qoderModel, routes: { official: updateRoute('official'), relay: updateRoute('relay') },
-      projectPolicies, dailyLimit, monthlyLimit, maxOutputTokens,
-    } });
-    await this.loadSettings(true);
-    this.state.status = '设置已保存。';
-  }
-
-  private async secret(route: Route) {
-    this.assertIdle();
-    const key = await vscode.window.showInputBox({
-      title: `Code Reader · ${route === 'official' ? '官方' : '中转'} API Key`, password: true, ignoreFocusOut: true,
-      validateInput: value => value.trim() ? null : '请输入 API Key。',
-    });
-    if (key === undefined) return;
-    this.assertIdle();
-    await this.backend.call('secret.set', { route, key: key.trim() });
-    await this.loadSettings(true);
-    this.state.status = 'API Key 已保存。';
-  }
-
-  private async clearSecret(route: Route) {
-    this.assertIdle();
-    const label = route === 'official' ? '官方' : '中转';
-    const confirm = '清除密钥';
-    const chosen = await vscode.window.showWarningMessage(`清除 DeepSeek ${label} API Key？`, { modal: true }, confirm);
-    if (chosen !== confirm) return;
-    this.assertIdle();
-    await this.backend.call('secret.set', { route, key: '' });
-    await this.loadSettings(true);
-    this.state.status = 'API Key 已清除。';
-  }
-
-  private async connectionTest(route: Route) {
-    this.state.status = '正在获取模型目录…';
-    this.paint();
-    const result = await this.backend.call<{ models: string[] }>('connection.test', { route });
-    this.state.status = `连接成功，返回 ${result.models.length} 个模型。`;
   }
 
   private async loadUsage(refresh = false, manual?: QoderManual) {
@@ -1003,7 +1068,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   }
 
 
-  private choose(choice: Choice) {
+  private async choose(choice: Choice) {
+    await this.loadSettings(true);
     if (!choice || typeof choice.model !== 'string' || choice.model.length > 256) return;
     if (choice.provider === 'api') {
       if (!this.state.settings?.config.connections?.some(connection => connection.id === choice.route)) return;
@@ -1016,6 +1082,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (!['qoder','workbuddy'].includes(choice.provider) && choice.model && choice.model !== pricedModel(this.state.settings?.config, choice)) return;
     this.customChoice = true;
     this.state.choice = { ...choice, model: choice.model.trim() };
+    if (this.root) await this.context.workspaceState.update(this.choiceKey(this.root), this.state.choice);
   }
 
   private reconcileChoice() {
@@ -1036,6 +1103,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (tab === 'history' && this.current) await this.loadHistory(this.current);
     if (tab === 'usage') await this.loadUsage();
     if (tab === 'settings') await this.loadSettings(true);
+    if (tab === 'project') await this.loadProjectMemory();
   }
 
   private async receive(message: Record<string, unknown>) {
@@ -1043,7 +1111,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     const dialog = this.current && this.current.key === message.key ? this.current : undefined;
     switch (message.type) {
       case 'tab': if (isTab(message.tab)) await this.selectTab(message.tab); return;
-      case 'choice': this.choose(message.choice as Choice); return;
+      case 'choice': await this.choose(message.choice as Choice); return;
       case 'confirmationPreference':
         if (typeof message.enabled === 'boolean') {
           await vscode.workspace.getConfiguration('codeReader').update('confirmBeforeSend', message.enabled, vscode.ConfigurationTarget.Global);
@@ -1060,6 +1128,9 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         }
         return;
       case 'index': await this.index(); return;
+      case 'open': await this.open(); return;
+      case 'createProjectMemory': await this.createProjectMemory(); return;
+      case 'cancelSummary': await this.cancelSummary(); return;
       case 'manager': await this.openManager(); return;
       case 'reconnect': await this.reconnect(); return;
       case 'cancel':
@@ -1097,12 +1168,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         this.state.status = '模型目录已更新。';
         return;
       case 'usage': await this.loadUsage(message.refresh === true, message.manual as QoderManual | undefined); return;
-      case 'settings':
-        if (message.config && message.root === this.root) await this.saveSettings(message.config as Config, this.root);
-        return;
-      case 'secret': if (isRoute(message.route)) await this.secret(message.route); return;
-      case 'clearSecret': if (isRoute(message.route)) await this.clearSecret(message.route); return;
-      case 'testConnection': if (isRoute(message.route)) await this.connectionTest(message.route); return;
+      case 'refreshSettings': await this.loadSettings(true); return;
     }
   }
 
@@ -1139,6 +1205,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     const data = dialog?.data;
     const backendIssue = this.backend.connectionIssue;
     const view: PanelState = {
+      summary: this.summary,
       backendIssue, reconnecting: this.reconnecting,
       confirmBeforeSend: this.confirmBeforeSend(), requestInfo: dialog?.requestInfo,
       ...rest, tab, root: this.root, file: dialog && target(dialog), key: dialog?.key,
@@ -1222,10 +1289,17 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (this.root !== root) {
       this.root = root;
       this.state.index = undefined;
+      const saved = root ? this.context.workspaceState.get<Choice>(this.choiceKey(root)) : undefined;
+      this.customChoice = Boolean(saved);
+      this.state.choice = saved || this.state.settings?.config.roleBindings?.daily ||
+        { provider: 'qoder', route: 'official', model: this.state.settings?.config.qoderModel || 'Efficient' };
+      if (this.state.settings) this.reconcileChoice();
       this.updatePolicy();
     }
     if (root && !this.projects.has(root)) this.projects.set(root, new Set());
   }
+
+  private choiceKey(root: string) { return 'model:' + root.replace(/\\/g, '/').toLowerCase(); }
 
   private updatePolicy() {
     const policies = this.state.settings?.config.projectPolicies || {};
@@ -1267,5 +1341,5 @@ function fileKey({ root, path }: FileTarget) {
 }
 
 function isRoute(value: unknown): value is Route { return value === 'official' || value === 'relay'; }
-function isTab(value: unknown): value is Tab { return value === 'read' || value === 'history' || value === 'usage' || value === 'settings'; }
+function isTab(value: unknown): value is Tab { return value === 'read' || value === 'history' || value === 'usage' || value === 'settings' || value === 'project'; }
 function isMode(value: unknown): value is EditorMode { return value === 'selection' || value === 'function' || value === 'ask'; }

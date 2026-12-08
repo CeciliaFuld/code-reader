@@ -55,8 +55,10 @@ if(-not $env:VCToolsInstallDir -and (Test-Path -LiteralPath $vswhere)) {
     }
 }
 $remap = '--remap-path-prefix=' + $root + '=/code-reader'
-if($env:CARGO_ENCODED_RUSTFLAGS) { $env:CARGO_ENCODED_RUSTFLAGS += [char]31 + $remap }
-elseif($env:RUSTFLAGS) { $env:RUSTFLAGS += ' "' + $remap + '"' }
+if($env:CARGO_ENCODED_RUSTFLAGS) {
+    if(($env:CARGO_ENCODED_RUSTFLAGS -split [char]31) -notcontains $remap) { $env:CARGO_ENCODED_RUSTFLAGS += [char]31 + $remap }
+}
+elseif($env:RUSTFLAGS) { if(-not $env:RUSTFLAGS.Contains($remap)) { $env:RUSTFLAGS += ' "' + $remap + '"' } }
 else { $env:CARGO_ENCODED_RUSTFLAGS = $remap }
 & $cargo $Task --manifest-path (Join-Path $root 'desktop/Cargo.toml') --release --locked
 if($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

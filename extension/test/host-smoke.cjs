@@ -12,20 +12,21 @@ exports.run = async () => {
   assert.ok(root, '烟测隔离项目已打开');
   const dataDir = path.join(__dirname, 'backend-data');
   await vscode.workspace.getConfiguration('codeReader').update('dataDir', dataDir, vscode.ConfigurationTarget.Global);
+  await vscode.workspace.getConfiguration('codeReader').update('backendPath', path.join(extension.extensionPath, 'bin', 'code-reader-backend.exe'), vscode.ConfigurationTarget.Global);
   const uri = vscode.Uri.joinPath(root.uri, 'sample.py');
   const document = await vscode.workspace.openTextDocument(uri);
   await vscode.window.showTextDocument(document);
   await vscode.commands.executeCommand('codeReader.open');
   assert.equal(extension.isActive, true, '打开侧栏会激活扩展');
   const commands = await vscode.commands.getCommands();
-  for (const command of ['explainSelection', 'explainFunction', 'ask', 'open', 'settings', 'indexProject', 'manager', 'reader.focus']) {
+  for (const command of ['explainSelection', 'explainFunction', 'ask', 'open', 'settings', 'indexProject', 'manager', 'createProjectMemory', 'reader.focus']) {
     assert.ok(commands.includes(`codeReader.${command}`), `已注册 ${command}`);
   }
   const editorPanels = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-    tab.label === 'Code Reader' && tab.input instanceof vscode.TabInputWebview);
-  assert.equal(editorPanels().length, 0, '阅读侧栏不占编辑器标签页');
+    tab.label.startsWith('Code Reader') && tab.input instanceof vscode.TabInputWebview);
+  assert.equal(editorPanels().length, 1, '阅读页使用独立编辑器标签');
   await vscode.commands.executeCommand('codeReader.settings');
-  assert.equal(editorPanels().length, 0, '设置仍在侧栏显示');
+  assert.equal(editorPanels().length, 1, '配置入口复用独立阅读页');
 
   const backendPath = path.join(extension.extensionPath, 'bin', 'code-reader-backend.exe');
   if (await fs.stat(backendPath).then(() => true, () => false)) {
@@ -36,8 +37,8 @@ exports.run = async () => {
 
   await vscode.commands.executeCommand('workbench.action.closeSidebar');
   await vscode.commands.executeCommand('codeReader.reader.focus');
-  assert.equal(editorPanels().length, 0, '重新打开侧栏仍不占编辑器标签页');
-  const report = `${vscode.version} registered-7 view-activation sidebar-focus settings-reuse no-editor-panel`;
+  assert.equal(editorPanels().length, 1, '活动栏入口不重复创建阅读页');
+  const report = `${vscode.version} commands-registered independent-reading-panel settings-reuse launcher-reuse local-index`;
   await fs.writeFile(path.join(__dirname, 'result.txt'), report);
   console.log(report);
 };

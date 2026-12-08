@@ -3,7 +3,7 @@
   "displayName": "Code Reader",
   "description": "在 VS Code 中阅读项目源码、查看上下文并检验理解。",
   "publisher": "code-reader-local",
-  "version": "0.2.9",
+  "version": "0.2.12",
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -31,7 +31,8 @@
     "onCommand:codeReader.settings",
     "onCommand:codeReader.indexProject",
     "onCommand:codeReader.manager",
-    "onView:codeReader.reader"
+    "onView:codeReader.reader",
+    "onCommand:codeReader.createProjectMemory"
   ],
   "main": "dist/extension.cjs",
   "contributes": {
@@ -53,18 +54,19 @@
       },
       {
         "command": "codeReader.open",
-        "title": "打开阅读侧栏",
-        "category": "Code Reader"
+        "title": "打开独立阅读页",
+        "category": "Code Reader",
+        "icon": "$(open-preview)"
       },
       {
         "command": "codeReader.moveToRight",
-        "title": "移到右侧独立整栏…",
+        "title": "在右侧打开独立阅读页",
         "category": "Code Reader",
         "icon": "$(layout-sidebar-right)"
       },
       {
         "command": "codeReader.settings",
-        "title": "打开设置",
+        "title": "配置与连接",
         "category": "Code Reader"
       },
       {
@@ -77,6 +79,12 @@
         "title": "打开管理器",
         "category": "Code Reader",
         "icon": "$(settings-gear)"
+      },
+      {
+        "command": "codeReader.createProjectMemory",
+        "title": "项目总览记忆库创建",
+        "category": "Code Reader",
+        "icon": "$(library)"
       }
     ],
     "viewsContainers": {
@@ -99,6 +107,11 @@
     },
     "menus": {
       "view/title": [
+        {
+          "command": "codeReader.open",
+          "when": "view == codeReader.reader",
+          "group": "navigation@0"
+        },
         {
           "command": "codeReader.moveToRight",
           "when": "view == codeReader.reader",
@@ -126,6 +139,13 @@
           "when": "editorTextFocus && resourceScheme == file",
           "group": "codeReader@3"
         }
+      ],
+      "editor/title": [
+        {
+          "command": "codeReader.open",
+          "when": "resourceScheme == file",
+          "group": "navigation@20"
+        }
       ]
     },
     "configuration": {
@@ -135,7 +155,7 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "markdownDescription": "是否在日常讲解、追问和答题反馈前额外弹窗确认。默认关闭：点击发送即提交，通道、模型和报价保留在侧栏；预算、模型匹配和源码校验仍生效。项目规划保留独立确认。"
+          "markdownDescription": "是否在讲解、追问、答题反馈和项目记忆库创建前额外弹窗确认。默认关闭：点击即提交，模型与报价显示在阅读页；预算、模型匹配和源码校验仍生效。未知费用模式仍按后台要求确认。"
         },
         "codeReader.backendPath": {
           "type": "string",

@@ -99,7 +99,10 @@ fn str_arg<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("缺少 {key}"))
 }
 fn canonical_root(root: &str) -> Result<String> {
-    Ok(std::fs::canonicalize(root)?.to_string_lossy().to_string())
+    Ok(std::fs::canonicalize(root)
+        .with_context(|| format!("无法访问项目目录 {root}，请确认文件夹仍然存在"))?
+        .to_string_lossy()
+        .to_string())
 }
 fn number_arg(params: &Value, key: &str, default: usize) -> usize {
     params[key]
@@ -118,6 +121,28 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     std::fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(temporary, path)?;
     Ok(())
+}
+
+/// 项目策略的键统一成规范路径，避免同一目录的别名绕过限制；
+/// 已经无法解析的路径按原样保留并回报，不让一个过期键把整份设置的保存失败。
+/// 保留原键仍然有效力：请求只在项目目录可访问时才会走到策略比对。
+fn active_policies(
+    policies: &HashMap<String, String>,
+) -> (HashMap<String, String>, Vec<String>) {
+    let mut active = HashMap::new();
+    let mut warnings = Vec::new();
+    for (root, policy) in policies {
+        match canonical_root(root) {
+            Ok(canonical) => {
+                active.insert(canonical, policy.clone());
+            }
+            Err(_) => {
+                warnings.push(format!("项目策略路径当前无法访问，已按原样保留：{root}"));
+                active.insert(root.clone(), policy.clone());
+            }
+        }
+    }
+    (active, warnings)
 }
 
 impl App {
@@ -1151,10 +1176,9 @@ impl App {
                     serde_json::from_value(r.params.get("config").cloned().context("缺少config")?)?;
                 let old = self.config.lock().unwrap().clone();
                 // 策略统一到规范路径，避免盘符/斜杠别名绕过敏感项目限制。
-                let mut policies = HashMap::new();
-                for (root, policy) in &config.project_policies {
-                    policies.insert(canonical_root(root)?, policy.clone());
-                }
+                // 已不存在的路径保留原写法：一个过期的策略不该让整份配置都存不进去，
+                // 否则切换/删除项目后连模型和价格都改不了，只能一直用不需要改配置的通道。
+                let (policies, warnings) = active_policies(&config.project_policies);
                 config.project_policies = policies;
                 providers::validate_config(&config)?;
                 providers::validate_connection_changes(&old, &config)?;
@@ -1178,7 +1202,7 @@ impl App {
                 std::fs::rename(path, self.dir.join("settings.json"))?;
                 *self.config.lock().unwrap() = config;
                 self.invalidate_pending(tx);
-                send(tx, &r.id, "result", json!({"saved":true}));
+                send(tx, &r.id, "result", json!({"saved":true,"warnings":warnings}));
             }
             "secret.set" => {
                 let _gate = self
@@ -1822,6 +1846,68 @@ mod tests {
         assert_eq!(rx.try_recv()?["type"], "result");
         assert!(rx.try_recv().is_err());
         assert!(app.requests.lock().unwrap().pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stale_project_policy_does_not_block_saving_model_prices() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Arc::new(App::new(dir.path().to_owned())?);
+        let live = dir.path().join("live-project");
+        std::fs::create_dir(&live)?;
+        // 已经删掉/改名、只剩策略记录的项目目录：以前会让整份配置保存失败。
+        let gone = dir.path().join("deleted-project");
+        let (config, _) = app.config_snapshot()?;
+        let mut changed = config.clone();
+        changed
+            .project_policies
+            .insert(gone.to_string_lossy().to_string(), "officialOnly".into());
+        changed
+            .project_policies
+            .insert(live.to_string_lossy().to_string(), "localOnly".into());
+        changed.routes.official.model = "deepseek-v4-pro".into();
+        changed.routes.official.input_per_million = Some(1.32);
+        changed.routes.official.output_per_million = Some(3.96);
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let request = Request {
+            id: "settings-rpc".into(),
+            method: "settings.set".into(),
+            params: json!({"config":changed}),
+        };
+        app.handle(&request, &tx, shutdown, connection)
+            .await?;
+        let result = rx.try_recv()?;
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["data"]["saved"], true);
+        let warnings = result["data"]["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("deleted-project"));
+        // 存在的目录仍统一成规范路径；失效目录按原样保留，策略没有因此丢失。
+        let (saved, _) = app.config_snapshot()?;
+        let canonical = std::fs::canonicalize(&live)?.to_string_lossy().to_string();
+        assert_eq!(
+            saved.project_policies.get(&canonical).map(String::as_str),
+            Some("localOnly")
+        );
+        assert_eq!(
+            saved
+                .project_policies
+                .get(&gone.to_string_lossy().to_string())
+                .map(String::as_str),
+            Some("officialOnly")
+        );
+        // 保存成功后价格缺口已补齐，同一模型可以正常报价。
+        let choice = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-v4-pro".into(),
+        };
+        assert!(providers::quote(&saved, &choice, "示例")
+            .unwrap()
+            .estimated_max_cost
+            .is_some());
         Ok(())
     }
 }
