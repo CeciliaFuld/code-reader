@@ -129,6 +129,18 @@ pub(crate) fn normalize_relative(path: &str) -> Result<String> {
     Ok(path)
 }
 
+// 与编辑器和 str::lines() 对齐：末尾换行不额外产生一行；空文本仍保留一行。
+pub(crate) fn logical_lines(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    if text.ends_with('\n') && lines.len() > 1 {
+        lines.pop();
+    }
+    lines
+}
+
 // 未保存的新文件也需要检查已存在的父目录和其中的符号链接。
 fn resolved_location(path: &Path) -> Result<PathBuf> {
     match path.canonicalize() {
@@ -151,13 +163,13 @@ fn resolved_location(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn project_file(root: &Path, relative: &str) -> Result<PathBuf> {
-    ensure!(!excluded(relative), "该文件位于排除目录或属于敏感文件");
+    ensure!(!sensitive_file(relative), "该文件属于敏感文件或位于敏感目录");
     let path = resolved_location(&join_relative(root, relative)).context("无法解析项目文件路径")?;
     let canonical_relative = path.strip_prefix(root).context("文件路径越出项目根目录")?;
     let canonical_relative = canonical_relative.to_string_lossy().replace('\\', "/");
     ensure!(
-        !canonical_relative.is_empty() && !excluded(&canonical_relative),
-        "该文件位于排除目录或属于敏感文件"
+        !canonical_relative.is_empty() && !sensitive_file(&canonical_relative),
+        "该文件属于敏感文件或位于敏感目录"
     );
     ensure!(
         canonical_relative == relative
@@ -230,6 +242,103 @@ fn excluded_directory(name: &str) -> bool {
             | ".ssh"
             | ".gnupg"
     )
+}
+
+// 显式选择文件时只拦截真正敏感的目录；data/models/build 等常见源码目录允许阅读。
+fn sensitive_directory(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git" | ".hg" | ".svn" | "secrets" | "credentials" | "private_keys" | ".aws" | ".ssh" | ".gnupg"
+    )
+}
+
+// 允许显式讲解的源码扩展名。凭据类文件名只有落在这些扩展名上才按源码放行，
+// 以免把 credentials.json、service_account.json 这类真正的数据文件送进模型上下文。
+fn source_extension(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().unwrap_or_default(),
+        "py" | "pyi"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "rs"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "java"
+            | "kt"
+            | "kts"
+            | "go"
+            | "rb"
+            | "php"
+            | "cs"
+            | "swift"
+            | "m"
+            | "mm"
+            | "scala"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "psm1"
+            | "lua"
+            | "r"
+            | "dart"
+            | "vue"
+            | "svelte"
+            | "sql"
+            | "css"
+            | "scss"
+            | "less"
+    )
+}
+
+// 显式文件可读性：不按首段拦截 secrets.py、credentials.ts 等常见源码文件名，
+// 也不拦截索引扫描排除的数据/产物目录。
+fn sensitive_file(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+    parts.any(sensitive_directory)
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || matches!(
+            name.as_str(),
+            ".npmrc"
+                | ".netrc"
+                | "_netrc"
+                | ".pypirc"
+                | ".git-credentials"
+                | ".git"
+                | "credentials"
+                | "secrets"
+                | "htpasswd"
+                | ".htpasswd"
+        )
+        || matches!(
+            name.rsplit('.').next().unwrap_or_default(),
+            "pem" | "key" | "p8" | "p12" | "pfx" | "jks" | "kdbx"
+        )
+        || (!source_extension(&name)
+            && matches!(
+                name.split('.').next().unwrap_or_default(),
+                "credential"
+                    | "credentials"
+                    | "secret"
+                    | "secrets"
+                    | "service-account"
+                    | "service_account"
+                    | "private-key"
+                    | "private_key"
+            ))
 }
 
 fn excluded(path: &str) -> bool {
@@ -1227,7 +1336,7 @@ fn write_chunks(tx: &Transaction<'_>, path: &str, text: &str, syntax: &Syntax) -
     let mut chunk = String::new();
     let mut start = 1;
     let mut end = 1;
-    for (index, line) in text.split('\n').enumerate() {
+    for (index, line) in logical_lines(text).into_iter().enumerate() {
         let number = index + 1;
         if number > start && (number - start == CHUNK_LINES || boundaries.contains(&number)) {
             insert.execute(params![path, start, end, chunk])?;
@@ -1237,7 +1346,7 @@ fn write_chunks(tx: &Transaction<'_>, path: &str, text: &str, syntax: &Syntax) -
         if number > start {
             chunk.push('\n');
         }
-        chunk.push_str(line.trim_end_matches('\r'));
+        chunk.push_str(line);
         end = number;
     }
     insert.execute(params![path, start, end, chunk])?;
@@ -1955,5 +2064,82 @@ mod tests {
         let report = index_project(&root, &data, &limits).unwrap();
         let map = fs::read_to_string(report.map_path).unwrap();
         assert!(map.contains("`README.md:3` A small sensor report reader."));
+    }
+
+    #[test]
+    fn explicit_selection_allows_common_source_directories_and_keeps_sensitive_paths_blocked() {
+        let (_temp, root, data) = fixture();
+        let root = canonical_root(&root).unwrap();
+        // 显式选择要能读到 data/models/build/out/vendor 里的源码，以及名字像凭据的源码文件。
+        for path in [
+            "src/data/loader.py",
+            "app/models/user.py",
+            "src/build/step.py",
+            "src/out/report.py",
+            "src/vendor/x.py",
+            "secrets.py",
+            "credentials.ts",
+            "private_key.py",
+            "service_account.py",
+        ] {
+            write(&root, path, "def ok(): return 1\n");
+            assert!(project_file(&root, path).is_ok(), "{path} 应可显式读取");
+        }
+        for path in [
+            ".env",
+            ".env.local",
+            "secrets/key.pem",
+            "credentials",
+            "id_rsa",
+            "id_ed25519.pub",
+            ".git/config",
+            ".ssh/config",
+            "private_keys/account.txt",
+            "cert.pem",
+            "api.key",
+            "vault.kdbx",
+        ] {
+            assert!(project_file(&root, path).is_err(), "{path} 应被拒绝");
+        }
+        // 索引扫描仍沿用范围更宽的排除规则，不因显式选择放宽。
+        write(&root, "src/main.py", "def main(): return 0\n");
+        let report = index_project(&root, &data, &IndexLimits::default()).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(paths(&open(&root, &data)), ["src/main.py"]);
+    }
+
+    #[test]
+    fn chunks_end_at_the_last_logical_line() {
+        let (_temp, root, data) = fixture();
+        let functions = 60;
+        let text = (1..=functions)
+            .map(|i| format!("def f{i}():\n    return {i}\n"))
+            .collect::<String>();
+        write(&root, "many.py", &text);
+        write(&root, "short.py", "def only():\n    return 1\n");
+        index_project(&root, &data, &IndexLimits::default()).unwrap();
+        let db = open(&root, &data);
+        for (path, expected_lines) in [("many.py", functions * 2), ("short.py", 2)] {
+            let mut stmt = db
+                .prepare(
+                    "SELECT start_line, end_line, body FROM chunks WHERE path = ?1 ORDER BY start_line",
+                )
+                .unwrap();
+            let chunks: Vec<(usize, usize, String)> = stmt
+                .query_map([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(!chunks.is_empty(), "{path}");
+            assert_eq!(chunks.last().unwrap().1, expected_lines, "{path}");
+            for (start, end, body) in chunks {
+                assert_eq!(
+                    body.lines().count(),
+                    end - start + 1,
+                    "{path}:{start}-{end}"
+                );
+            }
+        }
+        assert_eq!(text.lines().count(), functions * 2);
     }
 }

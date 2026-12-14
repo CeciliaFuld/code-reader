@@ -16,7 +16,7 @@ use std::{
 use tauri::{ipc::Channel, AppHandle, Manager, State, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons};
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{watch, Mutex},
     time::timeout,
 };
 
@@ -33,14 +33,20 @@ struct Desktop {
     launch_error: Option<String>,
     session: Mutex<Session>,
     summary_active: AtomicBool,
-    cancel_summary: Notify,
+    // 取消是锁存状态：通知早于等待点也不会丢失，准备阶段和生成阶段都能读取。
+    cancel_summary: watch::Sender<bool>,
 }
 
-struct SummaryGuard<'a>(&'a AtomicBool);
+struct SummaryGuard<'a> {
+    active: &'a AtomicBool,
+    cancel: &'a watch::Sender<bool>,
+}
 
 impl Drop for SummaryGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        // 先清掉取消锁存再释放占用标记，避免下一轮任务刚启动就被上一轮的清理覆盖。
+        self.cancel.send_replace(false);
+        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -87,7 +93,7 @@ impl Desktop {
                 start_error: None,
             }),
             summary_active: AtomicBool::new(false),
-            cancel_summary: Notify::new(),
+            cancel_summary: watch::channel(false).0,
         }
     }
 
@@ -150,6 +156,23 @@ impl Desktop {
 
 fn ui_error(error: anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+/// 确认框金额与阅读页一致：保留至多 6 位小数并去掉尾零，0 直接显示 0。
+fn format_amount(amount: f64) -> String {
+    let rounded = format!("{amount:.6}");
+    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 等待取消锁存。watch 的 `wait_for` 会返回持有读锁的 Ref，不能跨 await 持有，
+/// 否则 Tauri 命令的 Future 不再是 Send；这里在函数内消费掉 Ref。
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|cancelled| *cancelled).await;
 }
 
 #[tauri::command]
@@ -414,6 +437,11 @@ async fn install_extension(
     Ok(json!({"installed": true, "detail": detail}))
 }
 
+enum Prepared {
+    Approval(Value),
+    Finished(Value),
+}
+
 #[tauri::command]
 async fn project_summary(
     window: WebviewWindow,
@@ -427,40 +455,101 @@ async fn project_summary(
             !state.summary_active.swap(true, Ordering::AcqRel),
             "已有一个桌面项目总述任务在处理"
         );
-        let _active = SummaryGuard(&state.summary_active);
+        // 新任务开始时清掉上一轮残留的取消锁存；watch 订阅者在此后建立，取消不会丢。
+        state.cancel_summary.send_replace(false);
+        let _active = SummaryGuard {
+            active: &state.summary_active,
+            cancel: &state.cancel_summary,
+        };
+        let mut cancel = state.cancel_summary.subscribe();
         let exe = state
             .backend_exe
             .as_deref()
             .context("找不到 Code Reader 本地后台")?;
         let mut connection = Connection::open(exe, state.data_path()?).await?;
-        let id = connection
-            .send("project.summarize", json!({ "root": root }))
-            .await?;
-        let approve = async {
+        let already_cancelled = *cancel.borrow();
+        if already_cancelled {
+            return Ok(json!({"status":"cancelled"}));
+        }
+
+        // 开始前强制刷新项目索引，避免沿用旧符号目录；等待索引时也响应取消。
+        let _ = progress.send(json!({"type":"status","data":{"message":"正在更新项目索引…"}}));
+        let index_id = connection.send("index", json!({ "root": root })).await?;
+        let indexed = timeout(Duration::from_secs(120), async {
             loop {
-                let reply = connection.receive().await?;
-                if reply["id"] != id {
-                    continue;
-                }
-                match reply["type"].as_str() {
-                    Some("approvalRequired") => {
-                        return Ok::<_, anyhow::Error>(reply["data"].clone())
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut cancel) => {
+                        let _ = connection.send("cancel", json!({"requestId": index_id})).await;
+                        return Ok::<_, anyhow::Error>(None);
                     }
-                    Some("error") => bail!(
-                        "{}",
-                        reply["data"]["message"]
-                            .as_str()
-                            .unwrap_or("准备项目总述失败")
-                    ),
-                    _ => {
-                        let _ = progress.send(reply);
+                    reply = connection.receive() => {
+                        let reply = reply?;
+                        if reply["id"] != index_id { continue; }
+                        match reply["type"].as_str() {
+                            Some("error") => bail!(
+                                "更新项目索引失败：{}",
+                                reply["data"]["message"].as_str().unwrap_or("后台未返回错误详情")
+                            ),
+                            Some("result" | "done") => return Ok(Some(reply["data"].clone())),
+                            _ => { let _ = progress.send(reply); }
+                        }
                     }
                 }
             }
+        })
+        .await;
+        match indexed {
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => return Ok(json!({"status":"cancelled"})),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                let _ = connection.send("cancel", json!({"requestId": index_id})).await;
+                bail!("更新项目索引超时，已请求取消；本次尚未生成项目总述，费用以用量账本为准");
+            }
+        }
+        if *cancel.borrow() {
+            return Ok(json!({"status":"cancelled"}));
+        }
+
+        let id = connection
+            .send("project.summarize", json!({ "root": root }))
+            .await?;
+        let prepare = timeout(Duration::from_secs(120), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut cancel) => {
+                        let _ = connection.send("cancel", json!({"requestId": id})).await;
+                        return Ok::<Prepared, anyhow::Error>(Prepared::Finished(json!({"status":"cancelled"})));
+                    }
+                    reply = connection.receive() => {
+                        let reply = reply?;
+                        if reply["id"] != id { continue; }
+                        match reply["type"].as_str() {
+                            Some("approvalRequired") => return Ok(Prepared::Approval(reply["data"].clone())),
+                            // 报价前取消或失败会直接收到 done，必须立刻返回而不是等超时。
+                            Some("done") => return Ok(Prepared::Finished(reply["data"].clone())),
+                            Some("error") => bail!(
+                                "{}",
+                                reply["data"]["message"].as_str().unwrap_or("准备项目总述失败")
+                            ),
+                            _ => { let _ = progress.send(reply); }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let approval = match prepare {
+            Ok(Ok(Prepared::Approval(approval))) => approval,
+            Ok(Ok(Prepared::Finished(result))) => return Ok(result),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                let _ = connection.send("cancel", json!({"requestId": id})).await;
+                bail!("等待项目总述报价超时，已请求取消；若请求已发送，费用可能未知，请以用量账本为准");
+            }
         };
-        let approval = timeout(Duration::from_secs(90), approve)
-            .await
-            .context("生成项目总述报价超时")??;
         ensure!(approval["requestId"] == id, "项目总述报价不属于当前请求");
         let quote = &approval["quote"];
         let provider = quote["provider"]
@@ -478,52 +567,68 @@ async fn project_summary(
                 _ => "服务商未提供详细地址",
             });
         let note = quote["note"].as_str().context("项目总述报价缺少计费说明")?;
-        let cost = match (
-            quote["estimatedMaxCost"].as_f64(),
-            quote["currency"].as_str(),
-        ) {
-            (Some(amount), Some(currency)) => format!("{amount} {currency}"),
-            _ => "按服务方额度结算".into(),
+        let cost = match quote["estimatedMaxCost"].as_f64().filter(|amount| amount.is_finite()) {
+            Some(amount) => {
+                let amount = format_amount(amount);
+                match quote["currency"].as_str().filter(|currency| !currency.is_empty()) {
+                    Some(currency) => format!("{amount} {currency}"),
+                    None => amount,
+                }
+            }
+            None => "按服务方额度结算".into(),
         };
         let message = format!(
-            "项目：{root}\n服务商 / 通道：{provider} / {route}\n发送目标：{destination}\n模型：{}\n预计输入：{} 令牌\n最大输出：{} 令牌\n预计费用上限：{cost}\n\n{note}\n\n确认后会向上述服务发送项目上下文。",
+            "项目：{root}\n服务商 / 通道：{provider} / {route}\n发送目标：{destination}\n模型：{}\n预计输入：{} 令牌\n最大输出：{} 令牌\n参考费用估算（按最大输出计算）：{cost}\n\n{note}\n\n确认后会向上述服务发送项目上下文。",
             quote["model"].as_str().unwrap_or("模型未命名"), quote["estimatedInputTokens"], quote["maxOutputTokens"]
         );
         if !ask(&window, "确认生成项目总述", message, "确认发送") {
             let _ = connection.send("cancel", json!({"requestId": id})).await;
             return Ok(json!({"status":"cancelled"}));
         }
+        // 用户在确认框停留期间可能已点过停止；先取消，避免继续发送。
+        let already_cancelled = *cancel.borrow();
+        if already_cancelled {
+            let _ = connection.send("cancel", json!({"requestId": id})).await;
+            return Ok(json!({"status":"cancelled"}));
+        }
         let approval_id = connection.send("approve", json!({"requestId": id})).await?;
         let generation = async {
-            let mut cancelled = false;
+            let mut cancel_sent = false;
             loop {
                 tokio::select! {
-                    _ = state.cancel_summary.notified(), if !cancelled => {
-                        cancelled = true;
+                    biased;
+                    _ = wait_cancel(&mut cancel), if !cancel_sent => {
+                        cancel_sent = true;
+                        // 取消后保持连接并继续等 done，才能拿到最终状态和用量。
                         connection.send("cancel", json!({"requestId": id})).await?;
+                        let _ = progress.send(json!({"type":"status","data":{"message":"正在取消生成，等待最终状态…"}}));
                     }
                     reply = connection.receive() => {
                         let reply = reply?;
                         if reply["id"] != id && reply["id"] != approval_id { continue; }
                         match reply["type"].as_str() {
                             Some("error") => bail!("{}", reply["data"]["message"].as_str().unwrap_or("项目总述生成失败")),
-                            Some("done") if reply["id"] == id => return Ok(reply["data"].clone()),
+                            Some("done") if reply["id"] == id => return Ok::<Value, anyhow::Error>(reply["data"].clone()),
                             _ => { let _ = progress.send(reply); }
                         }
                     }
                 }
             }
         };
-        timeout(Duration::from_secs(300), generation)
-            .await
-            .context("等待项目总述超时")?
+        match timeout(Duration::from_secs(660), generation).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = connection.send("cancel", json!({"requestId": id})).await;
+                bail!("等待项目总述超时，已请求取消；本次费用可能未知，请以用量账本为准");
+            }
+        }
     };
     run.await.map_err(ui_error)
 }
 
 #[tauri::command]
 fn cancel_project_summary(state: State<'_, Desktop>) {
-    state.cancel_summary.notify_waiters();
+    state.cancel_summary.send_replace(true);
 }
 
 #[tauri::command]

@@ -3,7 +3,13 @@ use anyhow::{bail, ensure, Result};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::Value;
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +31,41 @@ pub(super) fn client() -> Result<&'static Client> {
         .map_err(|_| anyhow::anyhow!("无法初始化模型 HTTPS 客户端"))
 }
 
-pub(super) fn check_status(status: StatusCode, label: &str) -> Result<()> {
+/// 流式请求失败时的计费确定性：发送前失败的请求没有送达上游，不计入“可能已扣费”。
+#[derive(Debug)]
+pub(super) struct StreamFailure {
+    pub message: String,
+    pub possibly_billed: bool,
+}
+
+impl StreamFailure {
+    fn not_sent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            possibly_billed: false,
+        }
+    }
+
+    fn billed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            possibly_billed: true,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StreamFailure {}
+
+pub(super) fn check_status(
+    status: StatusCode,
+    label: &str,
+) -> std::result::Result<(), StreamFailure> {
     if status.is_success() {
         return Ok(());
     }
@@ -38,7 +78,33 @@ pub(super) fn check_status(status: StatusCode, label: &str) -> Result<()> {
         300..=399 => "接口返回重定向，密钥未转发",
         _ => "请求被拒绝",
     };
-    bail!("{label} HTTP {}，{reason}", status.as_u16())
+    // 非 2xx 表示上游明确拒绝，没有进入生成计费。
+    Err(StreamFailure::not_sent(format!(
+        "{label} HTTP {}，{reason}",
+        status.as_u16()
+    )))
+}
+
+/// 发送阶段失败：连接/构造错误尚未送达上游；其他发送中断保守按可能已扣费处理。
+fn send_failure(label: &str, error: &reqwest::Error) -> StreamFailure {
+    if error.is_connect() || error.is_builder() {
+        StreamFailure::not_sent(format!("无法连接 {label}"))
+    } else {
+        StreamFailure::billed(format!("无法连接 {label}"))
+    }
+}
+
+fn cancel_failure(label: &str, started: bool) -> StreamFailure {
+    StreamFailure {
+        message: format!("已取消 {label} 请求"),
+        // 只有 send() 开始轮询后才可能已经把请求交给上游；发送前取消仍是未发送。
+        possibly_billed: started,
+    }
+}
+
+/// 已收到响应后的读取、SSE 解析、无效 JSON、提前断开与空正文都按可能已扣费处理。
+fn body_failure(error: anyhow::Error) -> StreamFailure {
+    StreamFailure::billed(error.to_string())
 }
 
 pub(super) async fn read_stream(
@@ -46,30 +112,35 @@ pub(super) async fn read_stream(
     decoder: &mut Sse,
     cancel: CancellationToken,
     tx: &UnboundedSender<ProviderEvent>,
-) -> Result<()> {
+) -> std::result::Result<(), StreamFailure> {
     let label = decoder.label;
+    let started = AtomicBool::new(false);
     let operation = async {
-        let response = request
+        let sending = request
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send()
+            .send();
+        // 操作被轮询即已开始发送；之后再取消只能保守地按可能已扣费处理。
+        started.store(true, Ordering::SeqCst);
+        let response = sending
             .await
-            .map_err(|_| anyhow::anyhow!("无法连接 {label}"))?;
+            .map_err(|error| send_failure(label, &error))?;
         check_status(response.status(), label)?;
         let mut stream = response.bytes_stream();
         while let Some(bytes) = stream.next().await {
-            let bytes = bytes.map_err(|_| anyhow::anyhow!("{label} 响应流读取失败"))?;
-            decoder.push(&bytes, tx)?;
+            let bytes =
+                bytes.map_err(|_| body_failure(anyhow::anyhow!("{label} 响应流读取失败")))?;
+            decoder.push(&bytes, tx).map_err(body_failure)?;
             if decoder.done {
                 break;
             }
         }
-        decoder.finish(tx)
+        decoder.finish(tx).map_err(body_failure)
     };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(anyhow::anyhow!("已取消 {label} 请求")),
+        _ = cancel.cancelled() => Err(cancel_failure(label, started.load(Ordering::SeqCst))),
         result = tokio::time::timeout(REQUEST_TIMEOUT, operation) => {
-            result.unwrap_or_else(|_| Err(anyhow::anyhow!("{label} 请求超时")))
+            result.unwrap_or_else(|_| Err(StreamFailure::billed(format!("{label} 请求超时"))))
         }
     }
 }
@@ -611,5 +682,54 @@ mod tests {
         assert!(statuses.iter().any(|status| status.contains("达到最大输出限制")));
         assert_eq!(decoder.usage.input_tokens, Some(5));
         assert_eq!(decoder.usage.output_tokens, Some(1800));
+    }
+
+    #[tokio::test]
+    async fn non_success_status_is_not_billed() {
+        let failure = check_status(StatusCode::TOO_MANY_REQUESTS, "fixture").unwrap_err();
+        assert!(!failure.possibly_billed);
+        assert!(failure.to_string().contains("HTTP 429"), "{failure}");
+        let failure = check_status(StatusCode::BAD_GATEWAY, "fixture").unwrap_err();
+        assert!(!failure.possibly_billed);
+        assert!(check_status(StatusCode::OK, "fixture").is_ok());
+    }
+
+    #[tokio::test]
+    async fn failures_before_sending_are_not_billed_and_later_errors_are_billed() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut decoder = Sse::new(ApiProtocol::ChatCompletions, "fixture");
+        // https_only 客户端在发送前拒绝明文地址；这条路径不产生任何网络连接。
+        let request = client().unwrap().post("http://127.0.0.1:9/chat/completions");
+        let failure = read_stream(request, &mut decoder, CancellationToken::new(), &tx)
+            .await
+            .unwrap_err();
+        assert!(!failure.possibly_billed, "{}", failure.message);
+        assert!(failure.to_string().contains("无法连接 fixture"), "{failure}");
+        // 已开始发送后的取消保守按可能已扣费；发送前取消仍按未发送。
+        assert!(cancel_failure("fixture", true).possibly_billed);
+        assert!(!cancel_failure("fixture", false).possibly_billed);
+        // 200 之后的 SSE 解析、提前断开、空正文都由 decoder 报错，统一按可能已扣费处理。
+        assert!(body_failure(anyhow::anyhow!("SSE 解析失败")).possibly_billed);
+        assert!(body_failure(anyhow::anyhow!("流在结束标记前断开")).possibly_billed);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_sending_is_not_billed() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut decoder = Sse::new(ApiProtocol::ChatCompletions, "fixture");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // 已取消的 token 在 biased select 中先命中，发送操作不会被轮询，也不会联网。
+        let request = client()
+            .unwrap()
+            .post("https://api.deepseek.com/chat/completions");
+        let failure = read_stream(request, &mut decoder, cancel, &tx)
+            .await
+            .unwrap_err();
+        assert!(!failure.possibly_billed);
+        assert!(
+            failure.to_string().contains("已取消 fixture 请求"),
+            "{failure}"
+        );
     }
 }

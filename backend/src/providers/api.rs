@@ -1,8 +1,8 @@
 use super::{
-    chat_messages, connection, estimate_api_cost,
+    api_hit_price, api_prices, chat_messages, connection,
     http_stream::{self, Sse},
-    request_failure, valid_model, ApiConnection, ApiProtocol, ChatMessage, ConnectionStatus,
-    ProviderChoice, ProviderConfig, ProviderEvent, Usage, MAX_FRAME_BYTES,
+    request_failure_with, settle_cost, valid_model, ApiConnection, ApiProtocol, ChatMessage,
+    ConnectionStatus, ProviderChoice, ProviderConfig, ProviderEvent, Usage, MAX_FRAME_BYTES,
 };
 use anyhow::{bail, ensure, Result};
 use futures_util::StreamExt;
@@ -241,11 +241,18 @@ pub(super) async fn run(
     usage.known = counts.is_some();
     // 只有普通输入单价时，无法按服务端可能另计的缓存写入单价结算。
     if decoder.cache_write_tokens.unwrap_or(0) == 0 {
-        usage.cost = counts.and_then(|(input, output)| {
-            estimate_api_cost(connection, &choice.model, input, output)
-        });
+        usage.cost = settle_cost(
+            api_prices(connection, &choice.model),
+            api_hit_price(connection, &choice.model),
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_hit_tokens,
+            usage.cache_miss_tokens,
+        );
     }
-    result.map_err(|error| request_failure(error.to_string(), usage.clone()))?;
+    result.map_err(|failure| {
+        request_failure_with(failure.message, usage.clone(), failure.possibly_billed)
+    })?;
     Ok(usage)
 }
 

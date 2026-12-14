@@ -361,7 +361,8 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                if idle_app.idle_for() >= 600 && !idle_app.busy() {
+                // 仍有窗口连接（哪怕暂时没发请求）时不退出；只按最后活动时间与本机任务判断空闲。
+                if !idle_app.has_clients() && idle_app.idle_for() >= 600 && !idle_app.busy() {
                     stop.cancel();
                     break;
                 }

@@ -7,30 +7,70 @@ import { parseReply, parseStartup, type Reply, type Startup } from './protocol';
 
 const disconnected = '本地后台连接已结束。可以重新连接后台，再发起请求。';
 
-type Bootstrap = { dataDir?: string; backendPath?: string; managerPath?: string };
+export type Bootstrap = { dataDir?: string; backendPath?: string; managerPath?: string };
+export type BootstrapKey = keyof Bootstrap;
 
 function storageRoot(): string | undefined {
   const local = process.env.LOCALAPPDATA;
   return local && isAbsolute(local) ? join(local, 'CodeReader') : undefined;
 }
 
-async function readBootstrap(root: string | undefined): Promise<Bootstrap> {
+function bootstrapOverrideHint(keys: BootstrapKey[]): string {
+  const setting = (key: BootstrapKey) => key === 'dataDir' ? 'codeReader.dataDir' :
+    key === 'backendPath' ? 'codeReader.backendPath' : 'codeReader.managerPath';
+  return keys.map(setting).join(' 和 ');
+}
+
+function bootstrapError(file: string, keys: BootstrapKey[], detail: string): Error {
+  const hint = bootstrapOverrideHint(keys);
+  return new Error(`${detail}（${file}）。可在 VS Code 设置中填写 ${hint} 显式指定路径，或修复该文件后重试。`);
+}
+
+// 只校验调用方需要的字段：bootstrap 中与本场景无关的字段（例如启动后台时用不到的 managerPath）不应阻断启动。
+export async function readBootstrap(root: string | undefined, keys: BootstrapKey[]): Promise<Bootstrap> {
   if (!root) return {};
+  const file = join(root, 'bootstrap.json');
+  let paths: Record<string, unknown>;
   try {
     const value: unknown = JSON.parse(await readFile(join(root, 'bootstrap.json'), 'utf8'));
     if (typeof value !== 'object' || !value || Array.isArray(value)) throw new Error();
-    const paths = value as Record<string, unknown>;
-    const path = (key: string) => {
-      const value = paths[key];
-      if (value === null || value === undefined || value === '') return undefined;
-      if (typeof value !== 'string' || !isAbsolute(value)) throw new Error();
-      return value;
-    };
-    return { dataDir: path('dataDir'), backendPath: path('backendPath'), managerPath: path('managerPath') };
+    paths = value as Record<string, unknown>;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw new Error('无法读取 Code Reader 的 bootstrap.json，请检查应用目录设置。');
+    throw bootstrapError(file, keys, '无法读取 Code Reader 的 bootstrap.json');
   }
+  const result: Bootstrap = {};
+  for (const key of keys) {
+    const value = paths[key];
+    if (value === null || value === undefined || value === '') continue;
+    if (typeof value !== 'string' || !isAbsolute(value)) {
+      throw bootstrapError(file, keys, `Code Reader 的 bootstrap.json 中 ${key} 不是有效的绝对路径`);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+// 启动路径解析：显式设置优先；只有显式缺失的项才读 bootstrap，两项都显式给出时完全不读。
+export async function resolveBackendLaunch(input: {
+  root: string | undefined;
+  legacyDir: string;
+  explicitDataDir?: string;
+  explicitBackend?: string;
+  bundledExecutable: string;
+  bootstrap: (keys: BootstrapKey[]) => Promise<Bootstrap>;
+}): Promise<{ dataDir: string; executable: string }> {
+  const explicitDataDir = input.explicitDataDir?.trim() || undefined;
+  const explicitBackend = input.explicitBackend?.trim() || undefined;
+  const missing: BootstrapKey[] = [];
+  if (!explicitDataDir) missing.push('dataDir');
+  if (!explicitBackend) missing.push('backendPath');
+  const config = missing.length ? await input.bootstrap(missing) : {};
+  const dataDir = explicitDataDir || config.dataDir || (input.root ? join(input.root, 'data') : input.legacyDir);
+  const executable = explicitBackend || config.backendPath || input.bundledExecutable;
+  if (!isAbsolute(dataDir)) throw new Error('codeReader.dataDir 需要绝对路径。');
+  if (!isAbsolute(executable)) throw new Error('codeReader.backendPath 需要绝对路径。');
+  return { dataDir, executable };
 }
 
 function startupLine(child: ChildProcess): Promise<Startup> {
@@ -185,7 +225,7 @@ export class Backend {
     private readonly configuredExecutable?: () => string | undefined,
   ) {}
 
-  async managerPath() { return (await readBootstrap(storageRoot())).managerPath; }
+  async managerPath() { return (await readBootstrap(storageRoot(), ['managerPath'])).managerPath; }
 
   get running() { return this.connection?.open ?? false; }
 
@@ -233,11 +273,14 @@ export class Backend {
   private async start(): Promise<Connection> {
     if (process.platform !== 'win32') throw new Error('共享本地后台目前支持 Windows。');
     const root = storageRoot();
-    const config = await readBootstrap(root);
-    const dataDir = this.dataDirectory?.()?.trim() || config.dataDir || (root ? join(root, 'data') : this.legacyDir);
-    const executable = this.configuredExecutable?.()?.trim() || config.backendPath || this.executable();
-    if (!isAbsolute(dataDir)) throw new Error('codeReader.dataDir 需要绝对路径。');
-    if (!isAbsolute(executable)) throw new Error('codeReader.backendPath 需要绝对路径。');
+    const { dataDir, executable } = await resolveBackendLaunch({
+      root,
+      legacyDir: this.legacyDir,
+      explicitDataDir: this.dataDirectory?.(),
+      explicitBackend: this.configuredExecutable?.(),
+      bundledExecutable: this.executable(),
+      bootstrap: keys => readBootstrap(root, keys),
+    });
     await mkdir(dataDir, { recursive: true });
     if (this.disposing) throw new Error(disconnected);
 

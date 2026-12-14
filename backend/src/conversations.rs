@@ -310,10 +310,91 @@ impl Sessions {
     }
 
     pub fn rename_conversation_file(&self, root: &str, old: &str, new: &str) -> Result<()> {
+        let old = relative_path(old)?;
         let new = relative_path(new)?;
+        let old_name = old.rsplit('/').next().unwrap_or(&old);
+        let new_name = new.rsplit('/').next().unwrap_or(&new);
+        let transaction = self.0.unchecked_transaction()?;
+        let source: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM conversation_files WHERE root=?1 AND path=?2",
+                params![root, old],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(source) = source else {
+            // 源路径没有对话记录时没有需要合并或改名的历史。
+            return Ok(());
+        };
+        let target: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM conversation_files WHERE root=?1 AND path=?2",
+                params![root, new],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match target {
+            // 目标路径已有历史（改名到一个已存在的名字）：在事务内合并文件行。
+            // 先归档目标当前对话，再把源的全部对话挂到目标文件下，避免撞唯一索引。
+            Some(target) if target != source => {
+                let source_current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE file_id=?1 AND archived=0)",
+                    [&source],
+                    |r| r.get(0),
+                )?;
+                let target_current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE file_id=?1 AND archived=0)",
+                    [&target],
+                    |r| r.get(0),
+                )?;
+                if source_current && target_current {
+                    transaction.execute(
+                        "UPDATE conversations SET archived=1,updated=?2 WHERE file_id=?1 AND archived=0",
+                        params![target, Utc::now().to_rfc3339()],
+                    )?;
+                }
+                transaction.execute(
+                    "UPDATE conversations SET file_id=?2,
+                        title=CASE WHEN title=?3 THEN ?4 ELSE title END
+                     WHERE file_id=?1",
+                    params![source, target, old_name, new_name],
+                )?;
+                transaction.execute("DELETE FROM conversation_files WHERE id=?1", [&source])?;
+            }
+            // 目标不存在，或旧名与新名指向同一文件行（大小写等别名）：只改路径与标题。
+            _ => {
+                transaction.execute(
+                    "UPDATE conversation_files SET path=?2 WHERE id=?1",
+                    params![source, new],
+                )?;
+                transaction.execute(
+                    "UPDATE conversations SET title=?2 WHERE file_id=?1 AND title=?3",
+                    params![source, new_name, old_name],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// 文件已从项目删除或改名：把该路径的当前对话归档，历史仍可在归档列表中回看。
+    /// 没有文件记录时无需处理；路径必须是项目内的安全相对路径。
+    pub fn archive_deleted_file(&self, root: &str, path: &str) -> Result<()> {
+        let path = relative_path(path)?;
+        let file: Option<String> = self
+            .0
+            .query_row(
+                "SELECT id FROM conversation_files WHERE root=?1 AND path=?2",
+                params![root, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(file) = file else {
+            return Ok(());
+        };
         self.0.execute(
-            "UPDATE conversation_files SET path=?3 WHERE root=?1 AND path=?2",
-            params![root, relative_path(old)?, new],
+            "UPDATE conversations SET archived=1,updated=?2 WHERE file_id=?1 AND archived=0",
+            params![file, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
@@ -484,6 +565,128 @@ mod tests {
         let a = db.open_conversation("project", "renamed.py", false)?;
         assert_eq!(a["id"], id);
         assert_eq!(a["turnCount"], 32);
+        Ok(())
+    }
+
+    #[test]
+    fn renaming_onto_an_existing_file_merges_history_without_unique_conflicts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Sessions::open(dir.path())?;
+        let a1 = db.open_conversation("project", "a.py", true)?;
+        let a1_id = a1["id"].as_str().unwrap().to_owned();
+        db.save(
+            "a1-turn",
+            "project",
+            &json!({"conversationId":a1_id,"path":"a.py","created":"2026-01-01T00:00:00Z","status":"completed","body":"旧回答"}),
+        )?;
+        // 用户自定义标题不跟随文件名。
+        db.0.execute(
+            "UPDATE conversations SET title='自定义标题' WHERE id=?1",
+            [&a1_id],
+        )?;
+        let a2 = db.new_conversation("project", "a.py")?;
+        let a2_id = a2["id"].as_str().unwrap().to_owned();
+        db.save(
+            "a2-turn",
+            "project",
+            &json!({"conversationId":a2_id,"path":"a.py","created":"2026-01-02T00:00:00Z","status":"completed","body":"当前回答"}),
+        )?;
+
+        let b1 = db.open_conversation("project", "b.py", true)?;
+        let b1_id = b1["id"].as_str().unwrap().to_owned();
+        db.save(
+            "b1-turn",
+            "project",
+            &json!({"conversationId":b1_id,"path":"b.py","created":"2026-01-03T00:00:00Z","status":"completed","body":"b旧回答"}),
+        )?;
+        let b2 = db.new_conversation("project", "b.py")?;
+        let b2_id = b2["id"].as_str().unwrap().to_owned();
+
+        db.rename_conversation_file("project", "a.py", "b.py")?;
+
+        // 源 a.py 的当前对话成为 b.py 的唯一当前对话；b.py 原有当前对话被归档。
+        let current = db.open_conversation("project", "b.py", false)?;
+        assert_eq!(current["id"], a2_id);
+        assert_eq!(current["archived"], false);
+        assert!(db.open_conversation("project", "a.py", false)?.is_null());
+        let listed = db.list_conversations(Some("project"), Some("b.py"), None, 0, 50)?;
+        let items = listed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        let currents: Vec<_> = items
+            .iter()
+            .filter(|item| item["archived"] == false)
+            .collect();
+        assert_eq!(currents.len(), 1);
+        assert_eq!(currents[0]["id"], a2_id);
+        for id in [&a1_id, &a2_id, &b1_id, &b2_id] {
+            assert!(
+                items.iter().any(|item| item["id"] == *id),
+                "改名后缺少历史对话 {id}"
+            );
+        }
+        // 自动标题跟随新文件名；自定义标题保持不变；历史轮次全部保留。
+        let a1 = db.conversation(&a1_id, 0, 30, false)?;
+        assert_eq!(a1["archived"], true);
+        assert_eq!(a1["title"], "自定义标题");
+        assert_eq!(a1["turnCount"], 1);
+        assert_eq!(db.conversation(&a2_id, 0, 30, false)?["title"], "b.py");
+        assert_eq!(db.conversation(&a2_id, 0, 30, false)?["turnCount"], 1);
+        assert_eq!(db.conversation(&b1_id, 0, 30, false)?["title"], "b.py");
+        assert_eq!(db.conversation(&b2_id, 0, 30, false)?["archived"], true);
+
+        // 再改名到尚不存在的路径：直接改路径与自动标题，历史不受影响。
+        db.rename_conversation_file("project", "b.py", "c.py")?;
+        assert_eq!(db.open_conversation("project", "c.py", false)?["id"], a2_id);
+        assert_eq!(db.conversation(&a2_id, 0, 30, false)?["title"], "c.py");
+        assert_eq!(db.conversation(&a1_id, 0, 30, false)?["title"], "自定义标题");
+        assert!(db.open_conversation("project", "b.py", false)?.is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn renaming_archived_only_file_keeps_target_current_conversation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Sessions::open(dir.path())?;
+        let d = db.open_conversation("project", "d.py", true)?;
+        db.archive_conversation(d["id"].as_str().unwrap())?;
+        let b = db.open_conversation("project", "b.py", true)?;
+        let b_id = b["id"].as_str().unwrap().to_owned();
+        db.rename_conversation_file("project", "d.py", "b.py")?;
+        // 源文件没有当前对话时，目标当前对话保持不变；归档历史照常并入。
+        assert_eq!(db.open_conversation("project", "b.py", false)?["id"], b_id);
+        let merged = db.conversation(d["id"].as_str().unwrap(), 0, 30, false)?;
+        assert_eq!(merged["archived"], true);
+        assert_eq!(merged["title"], "b.py");
+        assert!(db.open_conversation("project", "d.py", false)?.is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn archived_deleted_file_keeps_history_and_reopens_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Sessions::open(dir.path())?;
+        let old = db.open_conversation("project", "gone.py", true)?;
+        let old_id = old["id"].as_str().unwrap().to_owned();
+        db.save(
+            "turn",
+            "project",
+            &json!({"conversationId":old_id,"path":"gone.py","created":"2026-01-01T00:00:00Z","status":"completed","body":"解释"}),
+        )?;
+        db.archive_deleted_file("project", "gone.py")?;
+        // 文件删除后当前对话为空，旧对话与轮次仍保留在归档列表。
+        assert!(db.open_conversation("project", "gone.py", false)?.is_null());
+        let archived = db.list_conversations(Some("project"), None, Some(true), 0, 30)?;
+        assert!(archived["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == old_id && item["turnCount"] == 1));
+        assert_eq!(db.conversation(&old_id, 0, 30, false)?["archived"], true);
+        // 之后同名文件重新出现可以开启新对话，不覆盖旧历史。
+        let fresh = db.open_conversation("project", "gone.py", true)?;
+        assert_ne!(fresh["id"], old_id);
+        assert!(db.archive_deleted_file("project", "../escape.py").is_err());
+        assert!(db.archive_deleted_file("project", "C:\\escape.py").is_err());
         Ok(())
     }
 

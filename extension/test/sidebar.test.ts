@@ -9,11 +9,17 @@ import { pricedModel, pricedModels, type Config, type Conversation, type FileTar
 
 test('同一官方连接可选两个已定价模型，不把未知模型退回便宜模型', () => {
   const route = { baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', currency: 'USD', inputPerMillion: 0.3, outputPerMillion: 1.2,
-    modelPrices: { 'deepseek-v4-pro': { inputPerMillion: 1.32, outputPerMillion: 3.96 }, 'deepseek-flash': { inputPerMillion: 0.3, outputPerMillion: 1.2 }, unknown: { inputPerMillion: null, outputPerMillion: null } } };
+    modelPrices: {
+      'deepseek-v4-pro': { inputPerMillion: 1.32, outputPerMillion: 3.96, cacheHitPerMillion: 0.06 },
+      'deepseek-flash': { inputPerMillion: 0.3, outputPerMillion: 1.2, cacheHitPerMillion: 0.05 },
+      unknown: { inputPerMillion: null, outputPerMillion: null },
+      'cache-only': { inputPerMillion: null, outputPerMillion: null, cacheHitPerMillion: 0.1 },
+    } };
   const config: Config = { qoderPath: 'qodercli', qoderRegion: 'international', qoderModel: 'Efficient', routes: { official: route, relay: { ...route, baseUrl: '' } }, projectPolicies: {}, dailyLimit: null, monthlyLimit: null, maxOutputTokens: 1800 };
   assert.deepEqual(pricedModels(config, { provider: 'deepseek', route: 'official' }), ['deepseek-flash', 'deepseek-v4-pro']);
   assert.equal(pricedModel(config, { provider: 'deepseek', route: 'official', model: 'deepseek-v4-pro' }), 'deepseek-v4-pro');
   assert.equal(pricedModel(config, { provider: 'deepseek', route: 'official', model: 'unknown' }), '');
+  assert.equal(pricedModel(config, { provider: 'deepseek', route: 'official', model: 'cache-only' }), '', '只有缓存单价不能启用模型');
 });
 
 test('自定义 API 的多个已定价模型都可选择，未定价模型保持不可用', () => {
@@ -134,6 +140,11 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   let finish!: () => void;
   let finishFailed!: () => void;
   let finishGrade!: () => void;
+  let finishNewConversation: (() => void) | undefined;
+  const newConversationId = 'a-new';
+  let sessionTurnId = 'a-next';
+  let finishMemory: (() => void) | undefined;
+  let explainMemoryError: string | null = null;
   let issueApproval = false;
   let duplicateApproval = false;
   let mismatchedQuote = false;
@@ -145,6 +156,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   let summaryRoot = '';
   let forceSummaryConfirmation = false;
   let summaryModel = '';
+  let summaryWarnings: { frameworkError?: string | null; memoryError?: string | null } = {};
   let summaryResolve: ((value: unknown) => void) | undefined;
   let summaryEvent: ((message: { id: string; type: string; data: object }) => void) | undefined;
   const apiRoute = { baseUrl: 'https://example.test/v1', model: 'default', currency: 'CNY', inputPerMillion: 1, outputPerMillion: 2,
@@ -170,6 +182,17 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
       if (method === 'conversation.open') return structuredClone(saved.get(params.path?.slice(0, 1) ?? '') || null);
       if (method === 'conversation.get') return structuredClone(saved.get(params.id!));
       if (method === 'conversation.draft') { saved.get(params.id!)!.draft = params.draft!; return {}; }
+      if (method === 'conversation.new') {
+        // 延迟返回，用于验证切换对话期间收到草稿与发送意图时的行为。
+        return new Promise(resolve => {
+          finishNewConversation = () => {
+            saved.set(newConversationId, {
+              id: newConversationId, root: params.root!, path: params.path!, title: 'a.ts', updated: '', draft: '', archived: false, turns: [],
+            });
+            resolve(structuredClone(saved.get(newConversationId)));
+          };
+        });
+      }
       if (method === 'index') return { projectId: 'project', files: 2, symbols: 2, warnings: [], skipped: 0, durationMs: 1, truncated: false, mapPath: '' };
       if (method === 'memory.list') return { items: [], hasMore: false };
       if (method === 'project.summarize') {
@@ -187,7 +210,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
       }
       if (method === 'approve' && summaryResolve) {
         summaryEvent?.({ type: 'text', id: requestId, data: { delta: '# Project overview' } });
-        summaryResolve({ status: 'completed', frameworkPath: 'fixture/项目知识框架.md' });
+        summaryResolve({ status: 'completed', frameworkPath: summaryWarnings.frameworkError ? null : 'fixture/项目知识框架.md', ...summaryWarnings });
         summaryResolve = undefined;
         return {};
       }
@@ -213,15 +236,19 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
         requestId = id;
         assert.equal(params.conversationId, 'a');
         assert.equal(params.choice?.model, 'DailyModel', '文件解释使用日常绑定模型');
-        event?.({ type: 'context', id, data: { conversationId: 'a', sessionId: 'a-next', sources: [], warnings: [] } });
+        event?.({ type: 'context', id, data: { conversationId: 'a', sessionId: sessionTurnId, sources: [], warnings: [] } });
         delta = () => event?.({ type: 'text', id, data: { delta: 'A-file answer' } });
         return new Promise(resolve => {
-          finishCancelled = () => resolve({ conversationId: 'a', sessionId: 'a-next', status: 'cancelled' });
-          finishFailed = () => resolve({ conversationId: 'a', sessionId: 'a-next', status: 'failed', quizError: '模型没有交付完整的检验题元数据' });
-          finishUnsaved = () => resolve({ conversationId: 'a', sessionId: 'a-next', status: 'completed', saved: false });
+          finishCancelled = () => resolve({ conversationId: 'a', sessionId: sessionTurnId, status: 'cancelled' });
+          finishFailed = () => resolve({ conversationId: 'a', sessionId: sessionTurnId, status: 'failed', quizError: '模型没有交付完整的检验题元数据' });
+          finishUnsaved = () => resolve({ conversationId: 'a', sessionId: sessionTurnId, status: 'completed', saved: false });
           finish = () => {
-            saved.get('a')!.turns.push({ ...turn, id: 'a-next', body: 'A-file answer', quiz: null, feedback: null });
-            resolve({ conversationId: 'a', sessionId: 'a-next', status: 'completed' });
+            saved.get('a')!.turns.push({ ...turn, id: sessionTurnId, body: 'A-file answer', quiz: null, feedback: null });
+            resolve({ conversationId: 'a', sessionId: sessionTurnId, status: 'completed' });
+          };
+          finishMemory = () => {
+            saved.get('a')!.turns.push({ ...turn, id: sessionTurnId, body: 'A-memory answer', quiz: null, feedback: null });
+            resolve({ conversationId: 'a', sessionId: sessionTurnId, status: 'completed', memoryError: explainMemoryError });
           };
           if (issueApproval) {
             if (changeSnapshot) a.document.getText = () => snapshot + '// changed';
@@ -257,7 +284,15 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
     delete globals[hook];
   }
   const workspaceValues = new Map<string, unknown>();
-  const workspaceState = { get: (key: string) => workspaceValues.get(key), update: async (key: string, value: unknown) => { workspaceValues.set(key, value); } };
+  const workspaceState = {
+    get: (key: string) => workspaceValues.get(key),
+    keys: () => [...workspaceValues.keys()],
+    update: async (key: string, value: unknown) => {
+      // 与 VS Code Memento 一致：value 为 undefined 时删除该键。
+      if (value === undefined) workspaceValues.delete(key);
+      else workspaceValues.set(key, value);
+    },
+  };
   const mockContext = () => ({ workspaceState, globalStorageUri: uris(root), extensionUri: uris(root), extensionPath: root, subscriptions: [] });
   const start = () => {
     bundle.exports.activate(mockContext());
@@ -371,6 +406,17 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   assert.equal(modalCount, previousModals + 1, '费用未知模式即使关闭日常确认也必须弹窗');
   assert.equal(approvedCount, 3, '取消未知费用确认不能发送');
   forceQuoteConfirmation = false;
+  // 讲解已保存但记忆摘录未写入时，完成状态保留明确告警。
+  sessionTurnId = 'a-memory';
+  explainMemoryError = '磁盘空间不足';
+  finishMemory = undefined;
+  const memoryExplain = commands.get('codeReader.explainSelection')!();
+  await until(() => Boolean(finishMemory));
+  finishMemory!();
+  await memoryExplain;
+  assert.match(viewState?.status ?? '', /已完成。/);
+  assert.match(viewState?.status ?? '', /记忆摘录未写入：磁盘空间不足/);
+  assert.equal(viewState?.conversation?.turns.at(-1)?.id, 'a-memory');
   await bundle.exports.deactivate();
   quizTypesAvailable = false;
   start();
@@ -379,12 +425,21 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   await commands.get('codeReader.explainSelection')!();
   assert.match(viewState?.error ?? '', /后台仍是旧版本/);
   assert.equal(calls.filter(method => method === 'explain').length, explanationsBefore, '旧后台不能静默忽略题型后继续收费生成');
+  // 改日常角色前先为当前项目保存一个自定义模型，验证角色变更会清理旧选择。
+  const modelKey = 'model:' + root.replace(/\\/g, '/').toLowerCase();
+  onMessage({ type: 'choice', choice: { provider: 'api', route: 'custom', model: 'default' } });
+  await until(() => viewState?.choice.model === 'default');
+  assert.equal((workspaceValues.get(modelKey) as { choice?: { model?: string }; daily?: { model?: string } })?.choice?.model, 'default');
+  assert.equal((workspaceValues.get(modelKey) as { daily?: { model?: string } })?.daily?.model, 'DailyModel', '保存条目带日常角色快照');
   // 管理器更改默认角色后，发送前读取的新配置必须生效。
   dailyModel = 'ChangedDaily';
   onMessage({ type: 'refreshSettings' });
   await until(() => viewState?.choice.model === 'ChangedDaily');
+  assert.equal(workspaceValues.has(modelKey), false, '改日常角色后清理旧的项目自定义模型');
   onMessage({ type: 'choice', choice: { provider: 'api', route: 'custom', model: 'alternate' } });
   await until(() => viewState?.choice.model === 'alternate');
+  // 旧版本只保存纯 Choice（无 daily 快照）：升级后仍应恢复该项目的自定义模型。
+  workspaceValues.set(modelKey, { provider: 'api', route: 'custom', model: 'alternate' });
   await bundle.exports.deactivate();
   start();
   await until(() => viewState?.choice.model === 'alternate');
@@ -402,6 +457,26 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   await until(() => viewState?.root === root);
   assert.equal(viewState?.choice.model, 'alternate', '返回原项目恢复该项目的模型');
   b.document.uri = uris(originalBPath);
+  // 切换对话期间：立即通知页面 changing；期间收到的草稿暂存、不写旧对话，切换结束后保存；发送/评分明确报错。
+  const switchingKey = viewState?.key;
+  assert.ok(switchingKey);
+  const explainCallsBefore = calls.filter(method => method === 'explain').length;
+  const gradeCallsBefore = calls.filter(method => method === 'grade').length;
+  onMessage({ type: 'new', key: switchingKey });
+  assert.equal(viewState?.changing, true, '开始切换对话立即通知页面');
+  await until(() => Boolean(finishNewConversation));
+  onMessage({ type: 'draft', key: switchingKey, draft: 'Typed while switching', edit: 2 });
+  onMessage({ type: 'explain', mode: 'ask', key: switchingKey, question: 'during switch', edit: 2 });
+  await until(() => /当前对话正在更新/.test(viewState?.error ?? ''));
+  assert.equal(calls.filter(method => method === 'explain').length, explainCallsBefore, '对话更新期间拒绝发起讲解并报错');
+  onMessage({ type: 'grade', key: switchingKey, id: 'a-first', answer: 'answer' });
+  await until(() => /当前对话正在更新/.test(viewState?.error ?? ''));
+  assert.equal(calls.filter(method => method === 'grade').length, gradeCallsBefore, '对话更新期间拒绝提交评分并报错');
+  finishNewConversation!();
+  await until(() => viewState?.changing === false && viewState?.conversation?.id === newConversationId);
+  await until(() => saved.get(newConversationId)?.draft === 'Typed while switching');
+  assert.equal(saved.get('a')?.draft, 'Unsent A draft', '切换期间的新草稿不写入旧对话');
+  assert.match(viewState?.draft ?? '', /Typed while switching/);
   const beforeProjectModals = modalCount;
   acceptModal = false;
   await commands.get('codeReader.createProjectMemory')!();
@@ -419,6 +494,7 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   assert.equal(summaryModel, 'OverviewModel', '创建项目记忆使用项目角色，不受日常模型切换影响');
   assert.equal(viewState?.summary?.body, '# Project overview');
   assert.equal(viewState?.summary?.frameworkPath, 'fixture/项目知识框架.md');
+  assert.equal(viewState?.summary?.status, '项目总览已保存到共享记忆库与知识框架文件。');
   assert.equal(viewState?.summary?.running, false);
   assert.equal(modalCount, beforeProjectModals + 2, '开启确认后项目创建仍可取消或确认');
   onMessage({ type: 'confirmationPreference', enabled: false });
@@ -428,6 +504,16 @@ test('文件切换、引用和宿主重开保留对话归属，后台流只更�
   await commands.get('codeReader.createProjectMemory')!();
   assert.equal(modalCount, beforeProjectModals + 3, '未知费用的项目创建仍强制确认');
   assert.equal(viewState?.summary?.status, '已取消创建。');
+  // 项目总览部分写入失败时保留明确告警，不能被“已保存”覆盖。
+  forceSummaryConfirmation = false;
+  acceptModal = false;
+  summaryWarnings = { frameworkError: '权限不足', memoryError: '记忆库写入失败' };
+  await commands.get('codeReader.createProjectMemory')!();
+  const warnedStatus = viewState?.summary?.status ?? '';
+  assert.match(warnedStatus, /项目总览已保存到共享记忆库/);
+  assert.match(warnedStatus, /警告/);
+  assert.match(warnedStatus, /知识框架文件未写入：权限不足/);
+  assert.match(warnedStatus, /记忆摘录未写入：记忆库写入失败/);
   await bundle.exports.deactivate();
 });
 

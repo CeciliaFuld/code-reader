@@ -1,8 +1,9 @@
 use super::{
-    estimate_cost,
+    deepseek_hit_price, deepseek_prices,
     http_stream::{self, Sse},
-    request_failure, route_config, secret, valid_model, ApiProtocol, ChatMessage, ConnectionStatus,
-    ProviderChoice, ProviderConfig, ProviderEvent, ThinkingEffort, Usage, MAX_FRAME_BYTES,
+    request_failure_with, route_config, secret, settle_cost, valid_model, ApiProtocol, ChatMessage,
+    ConnectionStatus, ProviderChoice, ProviderConfig, ProviderEvent, ThinkingEffort, Usage,
+    MAX_FRAME_BYTES,
 };
 use anyhow::{ensure, Result};
 use futures_util::StreamExt;
@@ -203,11 +204,19 @@ pub(super) async fn run(
     let mut usage = decoder.usage;
     let counts = usage.input_tokens.zip(usage.output_tokens);
     usage.duration_ms = Some(start.elapsed().as_millis() as u64);
-    usage.cost =
-        counts.and_then(|(input, output)| estimate_cost(settings, &choice.model, input, output));
+    usage.cost = settle_cost(
+        deepseek_prices(settings, &choice.model),
+        deepseek_hit_price(settings, &choice.model),
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_hit_tokens,
+        usage.cache_miss_tokens,
+    );
     usage.currency = (!settings.currency.is_empty()).then(|| settings.currency.clone());
     usage.known = counts.is_some();
-    result.map_err(|error| request_failure(error.to_string(), usage.clone()))?;
+    result.map_err(|failure| {
+        request_failure_with(failure.message, usage.clone(), failure.possibly_billed)
+    })?;
     Ok(usage)
 }
 

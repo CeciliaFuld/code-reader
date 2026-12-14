@@ -23,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
-const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+// 高强度思考的单轮生成可能接近十分钟；与 WorkBuddy 生成保持同一等待上限。
+const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const MODEL_TTL: Duration = Duration::from_secs(15 * 60);
 const SETTINGS: &str = r#"{"disableAllHooks":true,"hooksConfig":{"enabled":false},"enabledPlugins":{},"security":{"folderTrust":{"enabled":false}}}"#;
 const EMPTY_MCP: &str = r#"{"mcpServers":{}}"#;
@@ -254,7 +255,14 @@ fn empty_mcp_config(dir: &Path) -> Result<PathBuf> {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join("code-reader-mcp.json"));
+        // 只清理本应用写入的已知文件；未知内容不删，目录因此保留，避免误删用户文件。
+        for name in [
+            "code-reader-mcp.json",
+            "worker.mjs",
+            "workbuddy-core.mjs",
+        ] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
         let _ = std::fs::remove_dir(&self.0);
     }
 }
@@ -1140,5 +1148,37 @@ mod tests {
         assert_eq!(usage.plan_used, Some(0.0));
         assert_eq!(usage.add_on_total, Some(400.0));
         assert!(!usage.raw.contains('\x1b'));
+    }
+
+    #[test]
+    fn work_dir_drop_removes_worker_files_and_only_known_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = {
+            let dir = WorkDir::new(parent.path()).unwrap();
+            for name in ["code-reader-mcp.json", "worker.mjs", "workbuddy-core.mjs"] {
+                std::fs::write(dir.0.join(name), "fixture").unwrap();
+            }
+            dir.0.clone()
+        };
+        assert!(!path.exists(), "已知工作文件清理后目录应被删除");
+
+        // 未知内容不能被清理，目录也因此保留。
+        let remaining = {
+            let dir = WorkDir::new(parent.path()).unwrap();
+            std::fs::write(dir.0.join("worker.mjs"), "fixture").unwrap();
+            std::fs::write(dir.0.join("unknown.txt"), "keep").unwrap();
+            dir.0.clone()
+        };
+        assert!(!remaining.join("worker.mjs").exists());
+        assert_eq!(
+            std::fs::read_to_string(remaining.join("unknown.txt")).unwrap(),
+            "keep"
+        );
+        std::fs::remove_dir_all(&remaining).unwrap();
+    }
+
+    #[test]
+    fn long_generations_can_wait_ten_minutes() {
+        assert_eq!(RUN_TIMEOUT, Duration::from_secs(600));
     }
 }

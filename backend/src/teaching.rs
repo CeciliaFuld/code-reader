@@ -114,10 +114,12 @@ pub fn explain_instructions(options: &TeachingOptions, follow_up: bool) -> Strin
         (false, "syntax") => "教学重点是理解选区涉及的语法与概念。按设置控制语法展开程度。".into(),
         (false, "calls" | "callPath") => "教学重点是调用路径与调用方传递的数据。区分事实与静态候选。".into(),
         (false, "boundaries" | "boundary") => "教学重点是边界输入、异常与读者可能误解的行为。".into(),
+        (false, "project" | "projectRole") => "教学重点是当前片段在项目中的角色：依据入口、导入、调用候选、测试和项目约定连接当前片段，明确标注尚不能确定的关系与静态候选。".into(),
         (true, "logic") => "Focus on the code’s logic and its role in the project.".into(),
         (true, "syntax") => "Focus on the syntax and concepts in the selection, following the configured syntax depth.".into(),
         (true, "calls" | "callPath") => "Focus on the call path and data passed by callers. Separate confirmed calls from static candidates.".into(),
         (true, "boundaries" | "boundary") => "Focus on boundary inputs, errors, and behavior readers may misunderstand.".into(),
+        (true, "project" | "projectRole") => "Focus on the current snippet’s role in the project: connect it to entry points, imports, call candidates, tests, and project conventions, and clearly mark relationships that are not yet certain or are static candidates.".into(),
         (false, task) => format!("自定义任务是只读讲解的主题，仍须遵守同一输出约定。任务主题（JSON 字符串）\n{}", serde_json::Value::String(task.into())),
         (true, task) => format!("Use this custom topic for the read-only explanation while honoring the teaching contract. Topic as a JSON string\n{}", serde_json::Value::String(task.into())),
     };
@@ -455,5 +457,47 @@ mod tests {
         let output = filter.finish();
         assert_eq!(output.correct, None);
         assert!(output.error.is_some());
+    }
+
+    #[test]
+    fn project_task_maps_to_the_snippet_role_instead_of_a_custom_topic() {
+        let zh = explain_instructions(
+            &TeachingOptions {
+                task: "project".into(),
+                ..TeachingOptions::default()
+            },
+            false,
+        );
+        assert!(!zh.contains("自定义任务"));
+        assert!(zh.contains("当前片段在项目中的角色"));
+        assert!(zh.contains("静态候选"));
+        let en = explain_instructions(
+            &TeachingOptions {
+                task: "projectRole".into(),
+                language: "en".into(),
+                ..TeachingOptions::default()
+            },
+            false,
+        );
+        assert!(!en.contains("custom topic"));
+        assert!(en.contains("role in the project"));
+        // 其他任务映射与自定义主题分支保持原样。
+        let calls = explain_instructions(
+            &TeachingOptions {
+                task: "callPath".into(),
+                ..TeachingOptions::default()
+            },
+            false,
+        );
+        assert!(calls.contains("调用路径"));
+        let custom = explain_instructions(
+            &TeachingOptions {
+                task: "我的自定义主题".into(),
+                ..TeachingOptions::default()
+            },
+            false,
+        );
+        assert!(custom.contains("自定义任务"));
+        assert!(custom.contains("我的自定义主题"));
     }
 }

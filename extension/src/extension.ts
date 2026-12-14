@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { Backend, type Connection } from './backend';
+import { parseSavedChoice, sameChoice, type SavedModelChoice } from './model-choice';
 import { launcherHtml, panelHtml } from './panel';
 import { choiceLabel, defaultTeaching, messageOf, pricedModel, isChineseWorkBuddyModel, thinkingLabel } from './protocol';
 import type {
@@ -11,6 +12,7 @@ import type {
   Settings, SourceRef, Tab, TeachingOptions, Usage, ProjectSummary,
 } from './protocol';
 import { insideRoot, maxSnapshotBytes, sameRoot, snapshotHash, sourceFile, trackable } from './source';
+import { mergeLatestConversation, mergeOlderPage, patchConversationTurn, turnPatch } from './turns';
 
 const viewId = 'codeReader.reader';
 const pageSize = 30;
@@ -99,6 +101,9 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private indexing = false;
   private reconnecting = false;
   private customChoice = false;
+  // 项目自定义模型对应的日常角色快照；日常角色变化后据此失效旧选择。
+  private choiceBase?: Choice | null;
+  private readonly choiceKeys = new Set<string>();
   private summary?: ProjectSummary;
   private summaryRequest?: { id: string; connection?: Connection; ending: boolean; approvalSeen: boolean };
   private state: Pick<PanelState, 'tab' | 'status' | 'error' | 'busy' | 'choice' | 'settings' | 'index' | 'models' | 'usage' | 'projectPolicy'> = {
@@ -273,6 +278,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       await Promise.all([this.follow(undefined, true), this.loadSettings(true)]);
       if (this.state.tab === 'usage') await this.loadUsage();
       this.saveDraftSoon(this.current, 0);
+      // 断线期间积压的文件变化在重连后补做增量刷新。
+      this.scheduleRefresh();
     } finally {
       this.reconnecting = false;
     }
@@ -359,17 +366,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   }
 
   private mergeLatest(dialog: Dialog, data: Conversation | null) {
-    const previous = dialog.data;
-    if (data && previous?.id === data.id && previous.turns.length > pageSize) {
-      const ids = new Set(data.turns.map(turn => turn.id));
-      const overlap = previous.turns.findIndex(turn => ids.has(turn.id));
-      if (overlap > 0) {
-        const older = previous.turns.slice(0, overlap);
-        data.turns = [...older, ...data.turns];
-        data.hasMore = previous.hasMore;
-      }
-    }
-    dialog.data = data;
+    dialog.data = mergeLatestConversation(dialog.data, data, pageSize);
   }
 
   private async ensureConversation(dialog: Dialog, connection?: Connection) {
@@ -386,15 +383,16 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
 
   private receiveDraft(message: Record<string, unknown>) {
     const dialog = typeof message.key === 'string' ? this.dialogs.get(message.key) : undefined;
-    if (!dialog || dialog.changing || typeof message.draft !== 'string' || Buffer.byteLength(message.draft, 'utf8') > 12000 ||
+    if (!dialog || typeof message.draft !== 'string' || Buffer.byteLength(message.draft, 'utf8') > 12000 ||
         typeof message.edit !== 'number' || !Number.isSafeInteger(message.edit) || message.edit <= dialog.edit) return;
     dialog.draft = message.draft;
     dialog.edit = message.edit;
-    this.saveDraftSoon(dialog);
+    // 切换/重命名期间仍记录草稿但不写库，结束后由 changeConversation/rename 的收尾统一保存。
+    if (!dialog.changing) this.saveDraftSoon(dialog);
   }
 
   private saveDraftSoon(dialog?: Dialog, delay = 240) {
-    if (!dialog || dialog.edit === dialog.savedEdit || dialog.draftWrite) return;
+    if (!dialog || dialog.changing || dialog.edit === dialog.savedEdit || dialog.draftWrite) return;
     clearTimeout(dialog.draftTimer);
     dialog.draftTimer = setTimeout(() => {
       void this.flushDraft(dialog).catch(error => {
@@ -459,6 +457,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       gitHead: git.head, dirty: editor.document.isDirty || git.dirty, snapshot, question: question.trim(),
     };
     const dialog = this.selectFile(file)!;
+    if (dialog.changing) throw new Error('当前对话正在更新，请稍候再试。');
     this.state.tab = 'read';
     const operation = this.startOperation(dialog, '正在准备本地上下文…');
     try {
@@ -471,7 +470,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       const choice = this.state.choice;
       if (!choice.model) throw new Error('当前通道没有可用的已定价模型。请点击“打开管理器配置”，在 AI 连接中保存模型与价格，再返回选择模型。');
       await dialog.optionsWrite;
-      if (dialog.changing) throw new Error('当前对话正在更新。');
+      if (dialog.changing) throw new Error('当前对话正在更新，请稍候再试。');
       const conversation = await this.ensureConversation(dialog, connection);
       operation.conversationId = conversation.id;
       const indexedHead = this.indexedHeads.get(selection.root);
@@ -587,7 +586,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       // 每次手动创建前更新静态索引；后台负责上下文预算、版本校验和保存。
       await this.indexRoot(summary.root, this.gitRepository(folder.uri)?.state.HEAD?.commit, connection);
       if (request.ending) return;
-      const done = await connection.call<Done & { frameworkPath?: string }>('project.summarize', { root: summary.root, choice }, event => {
+      const done = await connection.call<Done>('project.summarize', { root: summary.root, choice }, event => {
         if (event.type === 'text') summary.body += (event.data as { delta: string }).delta;
         if (event.type === 'status') summary.status = (event.data as { message: string }).message;
         if (event.type === 'approvalRequired' && !request.approvalSeen) {
@@ -628,10 +627,18 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       }, request.id);
       if (approvalError) throw approvalError;
       if (done.saved === false) throw new Error('项目总览已生成，但共享记忆未能保存。正文保留在当前阅读页，请检查后台错误。');
-      summary.frameworkPath = done.frameworkPath;
-      summary.status = done.status === 'completed' ?
-        (done.frameworkPath ? '项目总览已保存到共享记忆库与知识框架文件。' : '项目总览已保存到共享记忆库，请在管理器查看。') :
-        done.status === 'cancelled' ? '已取消创建。' : '创建未完成，请检查模型配置和错误信息后重试。';
+      summary.frameworkPath = done.frameworkPath ?? undefined;
+      if (done.status === 'completed') {
+        const saved = done.frameworkPath ? '项目总览已保存到共享记忆库与知识框架文件。' : '项目总览已保存到共享记忆库，请在管理器查看。';
+        // 部分写入失败时保留明确告警，不能只显示“已保存”让用户误以为知识框架/记忆摘录齐全。
+        const warnings = [
+          done.frameworkError ? `知识框架文件未写入：${done.frameworkError}` : '',
+          done.memoryError ? `记忆摘录未写入：${done.memoryError}` : '',
+        ].filter(Boolean);
+        summary.status = warnings.length ? `${saved} 警告：${warnings.join('；')}。` : saved;
+      } else {
+        summary.status = done.status === 'cancelled' ? '已取消创建。' : '创建未完成，请检查模型配置和错误信息后重试。';
+      }
     } catch (error) {
       summary.status = '创建失败：' + messageOf(error);
       throw error;
@@ -708,6 +715,12 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private async complete(operation: Operation, done: Done, target: 'body' | 'feedback') {
     if (operation.turn && done.usage !== undefined) operation.turn[target === 'body' ? 'usage' : 'gradeUsage'] = done.usage;
     operation.turnId = done.sessionId || operation.turnId;
+    // 重载只取最新一页；先把本轮终局字段写回已加载轮次（尤其是较早的题目），重载合并时才不会回退到旧值。
+    const turn = operation.turn;
+    if (turn) {
+      const ids = [turn.id, operation.turnId].filter((id): id is string => Boolean(id));
+      operation.dialog.data = patchConversationTurn(operation.dialog.data, ids, turnPatch(target, turn, done));
+    }
     if (done.saved === false) {
       if (!operation.dialog.error) operation.dialog.error = '本轮结果未能保存。';
       await this.reloadAfterOperation(operation);
@@ -716,6 +729,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     operation.dialog.status = done.status === 'completed' ? '已完成。' :
       done.status === 'cancelled' ? '请求已取消。' : '请求未完成。';
     if (done.status === 'completed' && done.quizError) operation.dialog.status += ` ${done.quizError}`;
+    if (done.memoryError) operation.dialog.status += ` 记忆摘录未写入：${done.memoryError}`;
     await this.reloadAfterOperation(operation);
   }
 
@@ -853,6 +867,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   }
 
   private async grade(dialog: Dialog, id: string, answer: string) {
+    if (dialog.changing) throw new Error('当前对话正在更新，请稍候再试。');
     this.assertIdle();
     const item = dialog.data?.turns.find(turn => turn.id === id && turn.quiz);
     if (!answer.trim() || !item || item.status !== 'completed') throw new Error('请填写已完成讲解的检验题答案。');
@@ -936,7 +951,10 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     const newKey = fileKey(to);
     const dialog = this.dialogs.get(oldKey);
     const destination = this.dialogs.get(newKey);
-    if (dialog) dialog.changing = true;
+    if (dialog) {
+      dialog.changing = true;
+      this.paint();
+    }
     try {
       if (dialog) {
         await this.flushDraft(dialog);
@@ -959,7 +977,12 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         await this.lookup(updated);
       }
     } finally {
-      if (dialog) dialog.changing = false;
+      if (dialog) {
+        dialog.changing = false;
+        this.paint();
+        // 重命名期间收到的草稿此刻才写库（changing 期间 saveDraftSoon 不会启动写入）。
+        this.saveDraftSoon(dialog, 0);
+      }
     }
   }
 
@@ -983,8 +1006,7 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     try {
       const page = await this.backend.call<Conversation>('conversation.get', { id: data.id, offset: data.turns.length, limit: pageSize });
       if (this.current !== dialog || dialog.data?.id !== data.id) return;
-      const known = new Set(dialog.data.turns.map(turn => turn.id));
-      dialog.data = { ...dialog.data, turns: [...page.turns.filter(turn => !known.has(turn.id)), ...dialog.data.turns], hasMore: page.hasMore };
+      dialog.data = mergeOlderPage(dialog.data, page);
     } finally {
       dialog.paging = false;
     }
@@ -996,18 +1018,22 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (operation === 'restore' && (!id || !dialog.history?.items.some(item => item.archived && item.id === id))) return;
     if (operation === 'archive' && !dialog.data) return;
     dialog.changing = true;
+    this.paint();
     try {
       await this.flushDraft(dialog);
       await dialog.lookup;
       dialog.revision++;
       if (operation === 'archive') {
+        // 归档前再刷一次：changing 期间收到的草稿也先写入将被归档的对话。
+        await this.flushDraft(dialog);
         await this.backend.call('conversation.archive', { id: dialog.data!.id });
         dialog.data = null;
       } else {
         dialog.data = await this.backend.call<Conversation>(`conversation.${operation}`, operation === 'new' ? target(dialog) : { id });
       }
       dialog.solutions.clear();
-      dialog.draft = undefined;
+      // 不在这里清空 dialog.draft：changing 期间新收到的草稿要保留到切换结束再保存。
+      // 没有新草稿时，flushDraft 已清空本地草稿，页面会显示新/恢复对话自带的草稿。
       dialog.status = operation === 'archive' ? '对话已归档，可从历史恢复。' : '';
       dialog.history = undefined;
       if (this.current === dialog && this.state.tab === 'history') await this.loadHistory(dialog);
@@ -1017,6 +1043,9 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       }
     } finally {
       dialog.changing = false;
+      this.paint();
+      // 切换结束后保存期间暂存的草稿；归档后若仍有新草稿，会写入归档后新开的对话。
+      this.saveDraftSoon(dialog, 0);
     }
   }
 
@@ -1048,10 +1077,29 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
   private async loadSettings(force = false) {
     if (this.state.settings && !force) return;
     return this.settingsLoad ??= (async () => {
-      const previousRole = this.state.settings?.config.roleBindings?.daily;
+      const hadSettings = Boolean(this.state.settings);
+      const previousRole = this.currentDaily();
       const settings = this.state.settings = await this.backend.call<Settings>('settings.get');
-      if (previousRole && JSON.stringify(previousRole) !== JSON.stringify(settings.config.roleBindings?.daily)) this.customChoice = false;
-      if (!this.customChoice) this.state.choice = settings.config.roleBindings?.daily ||
+      const daily = settings.config.roleBindings?.daily ?? null;
+      const roleChanged = hadSettings && !sameChoice(previousRole, daily);
+      if (roleChanged) {
+        // 管理器改了日常角色：各项目保存的自定义模型一并失效，切回项目或重启都不会复活旧模型。
+        this.customChoice = false;
+        this.choiceBase = undefined;
+        await this.clearSavedChoices();
+      }
+      if (this.customChoice) {
+        if (this.choiceBase === undefined) {
+          // 旧版纯 Choice 没有 daily 快照：以当前日常角色为基准继续沿用项目选择。
+          this.choiceBase = daily;
+        } else if (!sameChoice(this.choiceBase, daily)) {
+          // 本会话未看到角色变更（例如重启或刚同步配置）：保存项快照与新日常角色不符，回退日常并清理当前项目。
+          this.customChoice = false;
+          this.choiceBase = undefined;
+          await this.deleteSavedChoice(this.root);
+        }
+      }
+      if (!this.customChoice) this.state.choice = daily ||
         { provider: 'qoder', route: 'official', model: settings.config.qoderModel };
       this.updatePolicy();
       this.reconcileChoice();
@@ -1082,7 +1130,43 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (!['qoder','workbuddy'].includes(choice.provider) && choice.model && choice.model !== pricedModel(this.state.settings?.config, choice)) return;
     this.customChoice = true;
     this.state.choice = { ...choice, model: choice.model.trim() };
-    if (this.root) await this.context.workspaceState.update(this.choiceKey(this.root), this.state.choice);
+    const daily = this.currentDaily();
+    this.choiceBase = daily;
+    if (this.root) {
+      const key = this.choiceKey(this.root);
+      this.choiceKeys.add(key);
+      const entry: SavedModelChoice = { choice: this.state.choice, daily };
+      await this.context.workspaceState.update(key, entry);
+    }
+  }
+
+  private currentDaily(): Choice | null {
+    return this.state.settings?.config.roleBindings?.daily ?? null;
+  }
+
+  private savedChoice(root: string): SavedModelChoice | undefined {
+    return parseSavedChoice(this.context.workspaceState.get(this.choiceKey(root)));
+  }
+
+  private choiceStorageKeys(): string[] {
+    const store = this.context.workspaceState;
+    // 真实 Memento 支持 keys()；测试或旧宿主没有该能力时退回到本会话记录过的键与当前项目键。
+    const keys = typeof store.keys === 'function' ? store.keys() :
+      [...this.choiceKeys, ...(this.root ? [this.choiceKey(this.root)] : [])];
+    return [...new Set(keys.filter(key => key.startsWith('model:')))];
+  }
+
+  private async forgetChoice(key: string) {
+    this.choiceKeys.delete(key);
+    await this.context.workspaceState.update(key, undefined);
+  }
+
+  private async clearSavedChoices() {
+    for (const key of this.choiceStorageKeys()) await this.forgetChoice(key);
+  }
+
+  private async deleteSavedChoice(root: string) {
+    if (root) await this.forgetChoice(this.choiceKey(root));
   }
 
   private reconcileChoice() {
@@ -1118,7 +1202,10 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         }
         return;
       case 'explain':
-        if (dialog && !dialog.changing && !this.reference && isMode(message.mode)) {
+        if (!dialog) return;
+        // 切换/重命名进行中不能静默丢弃发送意图，否则用户以为已提交。
+        if (dialog.changing) throw new Error('当前对话正在更新，请稍候再试。');
+        if (!this.reference && isMode(message.mode)) {
           const editor = this.editor();
           const file = this.fileOf(editor.document.uri);
           if (file && dialog.key === fileKey(file)) {
@@ -1136,7 +1223,12 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
       case 'cancel':
         if (this.operation && message.id === this.operation.id) await this.cancel(this.operation);
         return;
-      case 'grade': if (dialog && typeof message.id === 'string' && typeof message.answer === 'string') await this.grade(dialog, message.id, message.answer); return;
+      case 'grade':
+        if (dialog && typeof message.id === 'string' && typeof message.answer === 'string') {
+          if (dialog.changing) throw new Error('当前对话正在更新，请稍候再试。');
+          await this.grade(dialog, message.id, message.answer);
+        }
+        return;
       case 'reveal': if (dialog && typeof message.id === 'string') await this.reveal(dialog, message.id); return;
       case 'older': if (dialog) await this.loadOlder(dialog); return;
       case 'moreHistory': if (dialog) await this.loadHistory(dialog, true); return;
@@ -1162,7 +1254,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         return;
       case 'models':
         this.state.status = '正在更新模型目录…'; this.paint();
-        this.state.settings = await this.backend.call<Settings>('settings.get');
+        // 目录刷新同样重新读取配置，让管理器改过的日常角色能及时生效。
+        await this.loadSettings(true);
         this.state.models = await this.backend.call<Models>('models', {refresh:true});
         this.reconcileChoice();
         this.state.status = '模型目录已更新。';
@@ -1270,6 +1363,8 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
         }
       }
       this.schedulePaint();
+      // 刷新期间新到的文件变化保留在 projects 中；有积压才重新调度，避免无变化时循环刷新。
+      if (Array.from(this.projects.values()).some(paths => paths.size > 0)) this.scheduleRefresh();
     })().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }
@@ -1289,9 +1384,26 @@ class Reader implements vscode.Disposable, vscode.WebviewViewProvider {
     if (this.root !== root) {
       this.root = root;
       this.state.index = undefined;
-      const saved = root ? this.context.workspaceState.get<Choice>(this.choiceKey(root)) : undefined;
-      this.customChoice = Boolean(saved);
-      this.state.choice = saved || this.state.settings?.config.roleBindings?.daily ||
+      const saved = root ? this.savedChoice(root) : undefined;
+      const daily = this.currentDaily();
+      let adopt = Boolean(saved);
+      let base: Choice | null | undefined;
+      if (saved) this.choiceKeys.add(this.choiceKey(root));
+      if (saved) {
+        if (saved.daily === undefined) {
+          // 旧版纯 Choice 条目没有快照：先沿用；配置已加载时记录当前日常角色为基准，否则等 loadSettings 补记。
+          base = this.state.settings ? daily : undefined;
+        } else if (this.state.settings && !sameChoice(saved.daily, daily)) {
+          // 当前配置已加载且保存时的日常角色与现在不同：忽略旧选择并删除条目，避免旧项目模型压过新角色。
+          adopt = false;
+          void this.deleteSavedChoice(root).catch(() => undefined);
+        } else {
+          base = saved.daily;
+        }
+      }
+      this.customChoice = adopt;
+      this.choiceBase = adopt ? base : undefined;
+      this.state.choice = adopt && saved ? saved.choice : daily ||
         { provider: 'qoder', route: 'official', model: this.state.settings?.config.qoderModel || 'Efficient' };
       if (this.state.settings) this.reconcileChoice();
       this.updatePolicy();

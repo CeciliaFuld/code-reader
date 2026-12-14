@@ -1,6 +1,6 @@
 use crate::sessions::Sessions;
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -95,6 +95,52 @@ fn file_hash(path: &Path) -> Result<Vec<u8>> {
     Ok(digest.finalize().to_vec())
 }
 
+fn table_columns(connection: &Connection, schema: &str, table: &str) -> Result<Vec<String>> {
+    // schema 与 table 都来自本文件的固定列表，列名来自 SQLite 自身元数据。
+    let mut statement =
+        connection.prepare(&format!("PRAGMA {schema}.table_info(\"{table}\")"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// 返回旧表与当前表的共同列（按主表列顺序）；旧表不存在时返回 None。
+/// 旧表含有当前表没有的列时直接报错：宁可提示旧数据版本不兼容，也不静默丢数据。
+fn shared_columns(connection: &Connection, table: &str) -> Result<Option<Vec<String>>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy.sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let main_columns = table_columns(connection, "main", table)?;
+    let legacy_columns = table_columns(connection, "legacy", table)?;
+    ensure!(
+        !main_columns.is_empty(),
+        "当前数据库缺少表 {table}，无法迁移旧数据"
+    );
+    let unsupported: Vec<&str> = legacy_columns
+        .iter()
+        .filter(|column| !main_columns.contains(column))
+        .map(String::as_str)
+        .collect();
+    ensure!(
+        unsupported.is_empty(),
+        "旧数据表 {table} 含有当前版本不支持的列（{}），旧数据版本不兼容，已停止迁移且未改动当前数据",
+        unsupported.join("、")
+    );
+    let columns: Vec<String> = main_columns
+        .into_iter()
+        .filter(|column| legacy_columns.contains(column))
+        .collect();
+    ensure!(
+        !columns.is_empty(),
+        "旧数据表 {table} 与当前版本没有共同列，旧数据版本不兼容，已停止迁移"
+    );
+    Ok(Some(columns))
+}
+
 impl Sessions {
     pub fn migrate_legacy(&self, source: &Path, target: &Path) -> Result<Value> {
         let source = source.canonicalize().context("旧数据目录无法访问")?;
@@ -139,17 +185,35 @@ impl Sessions {
         let result = (|| -> Result<usize> {
             let transaction = self.0.unchecked_transaction()?;
             let mut imported = 0;
-            for table in ["sessions", "ledger", "attempts"] {
-                let exists:bool=self.0.query_row("SELECT EXISTS(SELECT 1 FROM legacy.sqlite_master WHERE type='table' AND name=?1)",[table],|r|r.get(0))?;
-                if exists {
-                    // 表名来自固定列表，所有外部路径通过绑定参数传入。
-                    let count = self.0.execute(
-                        &format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM legacy.{table}"),
-                        [],
-                    )?;
-                    if table == "sessions" {
-                        imported = count;
-                    }
+            // 对话、轮次、记忆与模型账本都要随旧库迁移：只搬 sessions 会丢失历史归属、
+            // 已归档草稿/教学选项与记忆条目。表名来自固定列表，列名取两边元数据交集。
+            for table in [
+                "sessions",
+                "ledger",
+                "ledger_models",
+                "attempts",
+                "conversation_files",
+                "conversations",
+                "conversation_turns",
+                "memory_entries",
+            ] {
+                let Some(columns) = shared_columns(&transaction, table)? else {
+                    continue;
+                };
+                // 列名来自 SQLite 元数据；引用时加双引号，避免保留字/特殊字符破坏语句。
+                let listed = columns
+                    .iter()
+                    .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let count = transaction.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO main.{table} ({listed}) SELECT {listed} FROM legacy.{table}"
+                    ),
+                    [],
+                )?;
+                if table == "sessions" {
+                    imported = count;
                 }
             }
             transaction.commit()?;
@@ -158,6 +222,8 @@ impl Sessions {
         let detach = self.0.execute_batch("DETACH DATABASE legacy");
         let imported = result?;
         detach?;
+        // 旧进程中断时留下的运行中/等待确认会话同样不能复活：迁移后立即收敛为终态。
+        self.recover_interrupted_sessions()?;
         self.init_conversations()?;
         // 索引是派生数据，复制已停止后台的索引快照；缺失时后续按需重建。
         let mut indexes = 0;
@@ -257,6 +323,250 @@ mod tests {
         fs::set_permissions(&lock_path, original)?;
         result
     }
+
+    #[test]
+    fn legacy_import_carries_conversations_memory_and_model_ledger() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        let (archived_id, current_id, unlinked_id);
+        {
+            let legacy = Sessions::open(&old)?;
+            // 旧对话：先填入草稿、教学选项与轮次，再开新对话使其归档。
+            let archived = legacy.open_conversation("p", "a.py", true)?;
+            archived_id = archived["id"].as_str().unwrap().to_owned();
+            legacy.set_conversation_draft(&archived_id, "未完成的草稿")?;
+            legacy.set_conversation_options(
+                &archived_id,
+                &json!({"syntax":"off","quiz":true,"syntaxQuiz":true,"logicQuiz":false,"language":"zh","task":"logic"}),
+            )?;
+            legacy.save(
+                "turn-old",
+                "p",
+                &json!({
+                    "conversationId":archived_id,"path":"a.py","created":"2026-01-01T00:00:00Z",
+                    "body":"旧回答","status":"completed"
+                }),
+            )?;
+            let current = legacy.new_conversation("p", "a.py")?;
+            current_id = current["id"].as_str().unwrap().to_owned();
+            legacy.save(
+                "turn-new",
+                "p",
+                &json!({
+                    "conversationId":current_id,"path":"a.py","created":"2026-01-02T00:00:00Z",
+                    "body":"新回答","status":"completed"
+                }),
+            )?;
+            // 旧版未关联对话的会话：迁移后应由 init_conversations 归入 b.py 的新对话。
+            legacy.save(
+                "turn-unlinked",
+                "p",
+                &json!({
+                    "path":"b.py","created":"2026-01-03T00:00:00Z","body":"老记录","status":"completed"
+                }),
+            )?;
+            // 旧进程中断时还在运行中的会话：迁移后应立即收敛为 failed，不能继续显示运行中。
+            legacy.save(
+                "turn-running",
+                "p",
+                &json!({
+                    "path":"c.py","body":"半截回答","status":"running","gradeStatus":"running"
+                }),
+            )?;
+            legacy.0.execute(
+                "INSERT INTO memory_entries(id,root,path,kind,title,body,source_hash,status,updated,user_edited,source_refs)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params!["mem-1","p","a.py","codeNote","旧笔记","旧记忆正文","hash-1","valid","2026-01-01T00:00:00+00:00",1,"[]"],
+            )?;
+            legacy.reserve("req-1", "deepseek", "official", "CNY", Some(0.1), None, None)?;
+            legacy.record_model("req-1", "deepseek-chat")?;
+            legacy.settle("req-1", Some(0.12), "settled")?;
+        }
+        let current = Sessions::open(&new)?;
+        let result = current.migrate_legacy(&old, &new)?;
+        assert_eq!(result["imported"], 4);
+        assert_eq!(result["sourcePreserved"], true);
+
+        // memory.list 的数据源随迁移保留。
+        let memory = current.list_memory(Some("p"), None, 0, 20)?;
+        let items = memory["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "mem-1");
+        assert_eq!(items[0]["text"], "旧记忆正文");
+        assert_eq!(items[0]["userEdited"], true);
+        // 迁移走 INSERT，记忆全文索引由触发器补建，检索索引必须同步可用。
+        let fts_hits: u64 = current.0.query_row(
+            "SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH ?1",
+            ["\"旧记忆正文\""],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fts_hits, 1);
+
+        // 旧 conversation id、归档状态、草稿、教学选项与轮次关联都保留。
+        let archived = current.conversation(&archived_id, 0, 30, false)?;
+        assert_eq!(archived["archived"], true);
+        assert_eq!(archived["draft"], "未完成的草稿");
+        assert_eq!(archived["teaching"]["syntax"], "off");
+        assert_eq!(archived["teaching"]["language"], "zh");
+        assert_eq!(archived["turnCount"], 1);
+        assert_eq!(archived["turns"][0]["body"], "旧回答");
+        assert_eq!(archived["turns"][0]["conversationId"], archived_id);
+        let open = current.open_conversation("p", "a.py", false)?;
+        assert_eq!(open["id"], current_id);
+        assert_eq!(open["turnCount"], 1);
+        assert_eq!(open["turns"][0]["body"], "新回答");
+        let linked = current.open_conversation("p", "b.py", false)?;
+        unlinked_id = linked["id"].as_str().unwrap().to_owned();
+        assert_eq!(linked["turnCount"], 1);
+        assert_eq!(linked["turns"][0]["body"], "老记录");
+        assert_eq!(linked["turns"][0]["legacy"], true);
+        let interrupted = current.get("turn-running")?;
+        assert_eq!(interrupted["status"], "failed");
+        assert_eq!(interrupted["gradeStatus"], "failed");
+        assert_eq!(interrupted["body"], "半截回答");
+
+        // 模型账本随迁移保留，并仍能按模型归类。
+        let usage = current.usage()?;
+        assert!(usage["byModel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["model"] == "deepseek-chat" && row["spent"] == 0.12));
+
+        // 重启（再次 init_conversations）不重复建轮次，旧对话仍归到原 id。
+        let turns_before: u64 =
+            current
+                .0
+                .query_row("SELECT COUNT(*) FROM conversation_turns", [], |r| r.get(0))?;
+        assert_eq!(turns_before, 4);
+        drop(current);
+        let reopened = Sessions::open(&new)?;
+        let turns_after: u64 =
+            reopened
+                .0
+                .query_row("SELECT COUNT(*) FROM conversation_turns", [], |r| r.get(0))?;
+        assert_eq!(turns_after, 4);
+        assert_eq!(
+            reopened.open_conversation("p", "a.py", false)?["id"],
+            current_id
+        );
+        assert_eq!(
+            reopened.conversation(&archived_id, 0, 30, false)?["turnCount"],
+            1
+        );
+        assert_eq!(
+            reopened.open_conversation("p", "b.py", false)?["id"],
+            unlinked_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_import_maps_older_tables_by_shared_columns() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        fs::create_dir_all(&old)?;
+        {
+            let legacy = Connection::open(old.join("sessions.sqlite"))?;
+            legacy.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, root TEXT NOT NULL, data TEXT NOT NULL, updated TEXT NOT NULL);
+                 CREATE TABLE conversation_files (id TEXT PRIMARY KEY, root TEXT NOT NULL COLLATE NOCASE, path TEXT NOT NULL COLLATE NOCASE, UNIQUE(root,path));
+                 -- 旧版本还没有 archived/draft/teaching 列，靠当前表默认值补齐。
+                 CREATE TABLE conversations (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, title TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL);
+                 CREATE TABLE conversation_turns (session_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created TEXT NOT NULL);
+                 -- 旧记忆表还没有 user_edited/source_refs 列。
+                 CREATE TABLE memory_entries (id TEXT PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,source_hash TEXT NOT NULL,status TEXT NOT NULL,updated TEXT NOT NULL);",
+            )?;
+            legacy.execute(
+                "INSERT INTO conversation_files VALUES ('file-1','p','a.py')",
+                [],
+            )?;
+            legacy.execute(
+                "INSERT INTO conversations VALUES ('conv-old','file-1','a.py','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            let data = json!({"conversationId":"conv-old","path":"a.py","body":"旧回答","status":"completed"})
+                .to_string();
+            legacy.execute(
+                "INSERT INTO sessions VALUES ('s-old','p',?1,'2026-01-01T00:00:00Z')",
+                [&data],
+            )?;
+            legacy.execute(
+                "INSERT INTO conversation_turns VALUES ('s-old','conv-old','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            legacy.execute(
+                "INSERT INTO memory_entries VALUES ('mem-old','p','a.py','codeNote','旧笔记','旧记忆','hash','valid','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+        }
+        let current = Sessions::open(&new)?;
+        let result = current.migrate_legacy(&old, &new)?;
+        assert_eq!(result["imported"], 1);
+        let conversation = current.conversation("conv-old", 0, 30, false)?;
+        // 旧 id 正常保留，缺失的新列由默认值补齐。
+        assert_eq!(conversation["archived"], false);
+        assert_eq!(conversation["draft"], "");
+        assert_eq!(conversation["teaching"], json!({}));
+        assert_eq!(conversation["title"], "a.py");
+        assert_eq!(conversation["turnCount"], 1);
+        assert_eq!(
+            current.open_conversation("p", "a.py", false)?["id"],
+            "conv-old"
+        );
+        let memory = current.list_memory(Some("p"), None, 0, 20)?;
+        let items = memory["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["text"], "旧记忆");
+        assert_eq!(items[0]["userEdited"], false);
+        assert_eq!(items[0]["sources"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_import_refuses_unknown_columns_instead_of_silently_dropping_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        fs::create_dir_all(&old)?;
+        {
+            let legacy = Connection::open(old.join("sessions.sqlite"))?;
+            legacy.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, root TEXT NOT NULL, data TEXT NOT NULL, updated TEXT NOT NULL);
+                 -- ledger 多出一列当前版本不认识的数据；复制应先写 sessions 再在 ledger 报错并整体回滚。
+                 CREATE TABLE ledger (id TEXT PRIMARY KEY, day TEXT NOT NULL, month TEXT NOT NULL, unit TEXT NOT NULL, provider TEXT NOT NULL, route TEXT NOT NULL, amount REAL, estimate REAL, status TEXT NOT NULL, future_column TEXT);",
+            )?;
+            legacy.execute(
+                "INSERT INTO sessions VALUES ('s-1','p','{}','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            legacy.execute(
+                "INSERT INTO ledger VALUES ('l-1','2026-01-01','2026-01','CNY','deepseek','official',0.1,NULL,'settled','新版本字段')",
+                [],
+            )?;
+        }
+        let current = Sessions::open(&new)?;
+        let error = current.migrate_legacy(&old, &new).unwrap_err().to_string();
+        assert!(error.contains("旧数据版本不兼容"), "实际错误：{error}");
+        assert!(error.contains("ledger"), "实际错误：{error}");
+        // 整个复制在事务内回滚：已写的 sessions 也必须撤销，不能只搬一半。
+        let sessions: u64 = current
+            .0
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let ledger: u64 = current
+            .0
+            .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))?;
+        assert_eq!((sessions, ledger), (0, 0));
+        // 失败不写入幂等标记，修正旧库后还能重试。
+        let imports: u64 = current
+            .0
+            .query_row("SELECT COUNT(*) FROM legacy_imports", [], |r| r.get(0))?;
+        assert_eq!(imports, 0);
+        Ok(())
+    }
+
     #[test]
     fn data_move_checks_copies_and_preserves_original() -> Result<()> {
         let temp = tempfile::tempdir()?;

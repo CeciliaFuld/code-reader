@@ -56,7 +56,7 @@ try{
   config.qoderPath=path.join(root,'tests/fixtures/fake-qoder.cjs');
   await result('settings.set',{config});
   const catalog=await result('models');
-  assert.deepEqual(catalog.qoder,['Efficient','DeepSeek-Flash'],JSON.stringify(catalog));
+  assert.deepEqual(catalog.qoder,['Efficient','DeepSeek-Flash','Qwen4-Max','Kimi-K3.1-Pro'],JSON.stringify(catalog));
   const index=await result('index',{root:sample});assert(index.files>=1);metrics.syntheticIndex=index;
   const selection={root:sample,path:'sample.py',language:'python',startLine:3,endLine:6,snapshot,
     fileHash:createHash('sha256').update(snapshot).digest('hex'),gitHead:null,dirty:false,question:'为什么要判断端点重合？'};

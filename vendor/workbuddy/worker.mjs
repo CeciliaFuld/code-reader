@@ -15,6 +15,8 @@ const region = request.region;
 if (!['cn', 'global'].includes(region)) throw new Error('Invalid region');
 let loginProblem = '未读取到该地区当前 WorkBuddy 登录，请先在官方客户端登录。';
 const loginDiagnostic = {currentFiles:0,encryptedFiles:0,parsedAccounts:0,nodeVersion:process.versions.node};
+// 只有真正向 WorkBuddy 上游发起网络请求后，失败才可能已经产生费用。
+let notSent = true;
 
 async function currentCredential() {
   let key;
@@ -59,7 +61,8 @@ try {
     const client = new core.WorkBuddyUpstreamClient();
     if (request.operation === 'generate') {
       const body = core.prepareChatBody(JSON.stringify({model:request.model,messages:request.messages,stream:true,max_tokens:request.maxOutputTokens,tools:[]}));
-      const answer = await client.chatStream(credential, body, AbortSignal.timeout(120000));
+      notSent = false;
+      const answer = await client.chatStream(credential, body, AbortSignal.timeout(570000));
       if (!answer.ok) throw new Error('Upstream request rejected');
       let pending = '', textBytes = 0;
       const decoder = new TextDecoder();
@@ -94,11 +97,13 @@ try {
     } else {
       const data = {region,loggedIn:true,accountKey:createHash('sha256').update(String(credential.uid ?? credential.uin) + ':' + region).digest('hex')};
       if (request.operation === 'models' || request.operation === 'inspect') {
+        notSent = false;
         const roster = await client.fetchModels(credential, AbortSignal.timeout(16000));
         data.models = roster.models.map(model => ({id:model.id,name:model.name,creditMultiplier:model.creditMultiplier ?? null,isFree:null}));
         if (roster.degraded) data.catalogWarning = '上游目录仅部分可用，未使用写死的默认模型代替实时结果。';
       }
       if (request.operation !== 'models') {
+        notSent = false;
         const credits = await client.fetchCredits(credential);
         data.remaining = credits.total;
         data.timestamp = new Date().toISOString();
@@ -121,6 +126,6 @@ try {
   }
 } catch {
   // 不转发可能包含账户或认证信息的第三方错误正文。
-  output({type:'error',message:'WorkBuddy 连接未完成：请核对官方客户端当前登录、地区和网络；未自动重试或切换账号。'});
+  output({type:'error',message:'WorkBuddy 连接未完成：请核对官方客户端当前登录、地区和网络；未自动重试或切换账号。',code:notSent ? 'not_sent' : 'possibly_billed'});
   process.exitCode = 1;
 }

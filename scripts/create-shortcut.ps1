@@ -1,6 +1,13 @@
 param([string]$ManagerExe,[string]$DataDir,[string]$BackendExe,[string]$ShortcutPath)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+function Quote-Arg([string]$Value) {
+    # 快捷方式的 Arguments 仍按 Windows 命令行解析。引号前的反斜杠成对翻倍；
+    # 值末尾的反斜杠紧邻闭合引号，也必须翻倍，否则 \" 会被当成转义引号吞掉后续参数。
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
 if(-not $ManagerExe) {
     $portable = Join-Path $root 'code-reader-manager.exe'
     if(Test-Path -LiteralPath $portable) { $ManagerExe = $portable }
@@ -31,7 +38,7 @@ if($DataDir) {
     $backend = (Resolve-Path -LiteralPath $BackendExe).Path
     if([IO.Path]::GetFileName($backend) -ne 'code-reader-backend.exe') { throw '请选择 Code Reader 后台程序。' }
     # 明确指定两条路径时，管理器可跳过不可访问的默认引导目录。
-    $shortcut.Arguments = '--data-dir "' + $DataDir + '" --backend "' + $backend + '"'
+    $shortcut.Arguments = '--data-dir ' + (Quote-Arg $DataDir) + ' --backend ' + (Quote-Arg $backend)
 }
 $shortcut.Description = 'Code Reader 项目内代码伴读 · 知识、对话与 AI 管理器'
 $icon = Join-Path $shortcut.WorkingDirectory 'code-reader.ico'

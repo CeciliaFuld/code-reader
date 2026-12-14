@@ -97,6 +97,10 @@ dd { margin: 1px 0 8px; overflow-wrap: anywhere; }
 .radius { border-radius: 8px; }
 #notice { padding: 10px 12px; margin-bottom: 14px; overflow-wrap: anywhere; white-space: pre-line; background: var(--selection); border-radius: 6px; }
 #notice[data-error="true"] { color: var(--error); background: var(--error-bg); }
+/* 项目总述进行中的固定横幅：切页后仍留在工作区顶部，可直接取消。 */
+#summary-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; position: sticky; top: 10px; z-index: 5; padding: 10px 12px; margin-bottom: 14px; overflow-wrap: anywhere; background: var(--selection); border: 1px solid #31516b; border-radius: 6px; }
+#summary-banner span { min-width: 0; }
+#summary-banner button { flex: 0 0 auto; }
 article + article { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; }
 article section { margin-top: 10px; }
 article section h3 { margin-bottom: 5px; }

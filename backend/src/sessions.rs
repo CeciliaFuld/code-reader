@@ -27,9 +27,53 @@ impl Sessions {
             [],
         )?;
         let sessions = Self(db);
+        sessions.recover_interrupted_sessions()?;
         sessions.init_conversations()?;
         sessions.init_memory()?;
         Ok(sessions)
+    }
+
+    /// 进程中断后恢复会话终态：运行中的请求不会自动重放，统一收敛为 failed；
+    /// 启动时不可能存在等待确认的请求，遗留的 awaitingApproval 收敛为 cancelled。
+    /// 只改状态字段，保留已落盘的正文、用量等；仅在有变化时写回，避免每次启动都改库。
+    pub(crate) fn recover_interrupted_sessions(&self) -> Result<()> {
+        let mut stmt = self.0.prepare("SELECT id,data FROM sessions")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let records = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, data) in records {
+            let Ok(mut session) = serde_json::from_str::<Value>(&data) else {
+                continue;
+            };
+            let Some(object) = session.as_object_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            match object.get("status").and_then(Value::as_str) {
+                Some("running" | "streaming") => {
+                    object.insert("status".into(), json!("failed"));
+                    changed = true;
+                }
+                Some("awaitingApproval") => {
+                    object.insert("status".into(), json!("cancelled"));
+                    changed = true;
+                }
+                _ => {}
+            }
+            if object.get("gradeStatus").and_then(Value::as_str) == Some("running") {
+                object.insert("gradeStatus".into(), json!("failed"));
+                changed = true;
+            }
+            if changed {
+                self.0.execute(
+                    "UPDATE sessions SET data=?2 WHERE id=?1",
+                    params![id, session.to_string()],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save(&self, id: &str, root: &str, data: &Value) -> Result<()> {
@@ -62,6 +106,8 @@ impl Sessions {
             item.as_object_mut().map(|v| {
                 v.remove("context");
                 v.remove("gradePrompt");
+                // 选区历史上下文只供模型续聊使用，不作为历史列表的公开数据返回。
+                v.remove("historyContext");
             });
             if let Some(quiz) = item.get_mut("quiz").and_then(Value::as_object_mut) {
                 quiz.remove("answer");
@@ -229,13 +275,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         {
             let db = Sessions::open(dir.path())?;
-            db.save("s", "project", &json!({"context":"private snippet","quiz":{"question":"why?","answer":"secret","rubric":["a"]}}))?;
+            db.save(
+                "s",
+                "project",
+                &json!({
+                    "context":"private snippet",
+                    "historyContext":"private selection",
+                    "quiz":{"question":"why?","answer":"secret","rubric":["a"]}
+                }),
+            )?;
             db.reserve("r", "deepseek", "relay", "USD", Some(0.2), Some(0.5), None)?;
         }
         let db = Sessions::open(dir.path())?;
         let history = db.history("project")?;
         assert!(history[0].get("context").is_none());
+        assert!(history[0].get("historyContext").is_none());
         assert!(history[0]["quiz"].get("answer").is_none());
+        assert!(history[0]["quiz"].get("rubric").is_none());
         assert!(db
             .reserve("r2", "deepseek", "relay", "USD", Some(0.4), Some(0.5), None)
             .is_err());
@@ -253,6 +309,56 @@ mod tests {
                 None
             )
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_recovers_interrupted_session_terminal_states() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        {
+            let db = Sessions::open(dir.path())?;
+            db.save(
+                "running",
+                "p",
+                &json!({"path":"a.py","body":"半截正文","status":"running","gradeStatus":"running"}),
+            )?;
+            db.save(
+                "streaming",
+                "p",
+                &json!({"path":"b.py","body":"半截正文2","status":"streaming"}),
+            )?;
+            db.save(
+                "awaiting",
+                "p",
+                &json!({"path":"c.py","status":"awaitingApproval"}),
+            )?;
+            db.save(
+                "grading",
+                "p",
+                &json!({"path":"d.py","body":"完成正文","status":"completed","gradeStatus":"running"}),
+            )?;
+            db.save(
+                "finished",
+                "p",
+                &json!({"path":"e.py","body":"完成正文","status":"completed","gradeStatus":"completed"}),
+            )?;
+        }
+        let db = Sessions::open(dir.path())?;
+        let running = db.get("running")?;
+        assert_eq!(running["status"], "failed");
+        assert_eq!(running["gradeStatus"], "failed");
+        assert_eq!(running["body"], "半截正文");
+        let streaming = db.get("streaming")?;
+        assert_eq!(streaming["status"], "failed");
+        assert_eq!(streaming["body"], "半截正文2");
+        assert_eq!(db.get("awaiting")?["status"], "cancelled");
+        let grading = db.get("grading")?;
+        assert_eq!(grading["status"], "completed");
+        assert_eq!(grading["gradeStatus"], "failed");
+        assert_eq!(grading["body"], "完成正文");
+        let finished = db.get("finished")?;
+        assert_eq!(finished["status"], "completed");
+        assert_eq!(finished["gradeStatus"], "completed");
         Ok(())
     }
 }

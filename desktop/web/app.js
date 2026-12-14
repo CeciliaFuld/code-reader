@@ -3,11 +3,17 @@ import { bindingOptions, choiceKey, providerKey, providerOptions, updateQoderDef
 const { invoke, Channel } = window.__TAURI__.core;
 const page = document.getElementById('page');
 const notice = document.getElementById('notice');
+const summaryBanner = document.getElementById('summary-banner');
+const summaryBannerText = document.getElementById('summary-banner-text');
+const summaryBannerCancel = document.getElementById('summary-banner-cancel');
 const nav = Array.from(document.querySelectorAll('nav button'));
 const pageSize = 20;
 let generation = 0;
 let projectFilter = '';
 let startupCheck = false;
+let activeSummary = null;
+let lastSummary = null;
+let summaryUi = null;
 
 function node(tag, attrs, ...children) {
   const element = document.createElement(tag);
@@ -68,6 +74,117 @@ function dated(value) {
   const date = new Date(value);
   return value && !Number.isNaN(date.getTime()) ? date.toLocaleString('zh-CN') : '';
 }
+// 仅用于显示：资料路径在磁盘/配置中保留规范路径，界面上去掉 Windows 的 \\?\ 前缀。
+function displayPath(value) {
+  if (typeof value !== 'string') return value ?? '';
+  if (value.startsWith('\\\\?\\UNC\\')) return '\\\\' + value.slice(8);
+  if (value.startsWith('\\\\?\\')) return value.slice(4);
+  return value;
+}
+// 统一金额显示，去掉浮点尾数并保留单位（credits 等）；未知值不伪造为 0。
+function money(value, unit = '', digits = 8) {
+  if (value == null || value === '') return '未知';
+  const number = Number(value);
+  const text = Number.isFinite(number)
+    ? number.toLocaleString('zh-CN', { maximumSignificantDigits: digits })
+    : String(value);
+  return unit ? text + ' ' + unit : text;
+}
+
+function syncSummaryView() {
+  const running = Boolean(activeSummary);
+  if (summaryBanner) {
+    summaryBanner.hidden = !running;
+    if (running && summaryBannerText) {
+      summaryBannerText.textContent = `正在生成项目总述：${activeSummary.name} · ${activeSummary.statusText}`;
+    }
+    if (summaryBannerCancel) {
+      summaryBannerCancel.hidden = !running;
+      summaryBannerCancel.disabled = Boolean(activeSummary?.cancelRequested);
+    }
+  }
+  if (!summaryUi) return;
+  const currentRoot = summaryUi.currentRoot();
+  const state = activeSummary ?? (lastSummary && lastSummary.root === currentRoot ? lastSummary : null);
+  if (!state) {
+    summaryUi.output.hidden = true;
+    summaryUi.project.disabled = false;
+    summaryUi.start.disabled = !currentRoot;
+    summaryUi.start.title = '';
+    return;
+  }
+  summaryUi.output.hidden = false;
+  summaryUi.target.textContent = '目标项目：' + state.name;
+  summaryUi.status.textContent = state.statusText;
+  summaryUi.status.className = state.error ? 'warning' : 'muted';
+  summaryUi.text.textContent = state.text ?? '';
+  summaryUi.cancel.hidden = !running;
+  summaryUi.cancel.disabled = Boolean(activeSummary?.cancelRequested);
+  summaryUi.project.disabled = running;
+  summaryUi.start.disabled = !currentRoot;
+  summaryUi.start.title = running ? '正在生成项目总述，请等待完成或先停止生成' : '';
+}
+
+async function cancelActiveSummary() {
+  if (!activeSummary || activeSummary.cancelRequested) return;
+  activeSummary.cancelRequested = true;
+  activeSummary.statusText = '正在取消，等待最终状态…';
+  syncSummaryView();
+  try {
+    await invoke('cancel_project_summary');
+  } catch (error) {
+    if (activeSummary) {
+      activeSummary.cancelRequested = false;
+      activeSummary.statusText = '取消请求发送失败：' + String(error);
+      syncSummaryView();
+    }
+    message('取消请求发送失败：' + String(error), true);
+  }
+}
+
+function finishSummary(root, completed, failure) {
+  if (!activeSummary || activeSummary.root !== root) return;
+  const { name, text, failureMessage } = activeSummary;
+  let status;
+  let statusText;
+  let error = false;
+  if (failure) {
+    status = 'failed';
+    error = true;
+    statusText = '项目总述失败：' + failure;
+  } else if (completed?.status === 'cancelled') {
+    status = 'cancelled';
+    statusText = '项目总述已取消。';
+  } else if (completed?.status === 'failed') {
+    status = 'failed';
+    error = true;
+    const detail = completed.error || completed.message || failureMessage;
+    statusText = detail ? '项目总述生成失败：' + detail : '项目总述生成失败。';
+  } else {
+    status = 'completed';
+    const errors = [];
+    if (completed?.memoryError) errors.push('记忆摘录未写入：' + completed.memoryError);
+    if (completed?.frameworkError) errors.push('知识框架文件未写入：' + completed.frameworkError);
+    const saved = completed?.saved !== false;
+    const base = !saved
+      ? '项目分析未能保存到记忆。'
+      : completed?.frameworkPath
+        ? '项目知识框架已保存到记忆和文件：' + completed.frameworkPath
+        : '项目分析已保存到记忆；知识框架文件未生成。';
+    statusText = [base, ...errors].join('\n');
+    error = errors.length > 0 || !saved;
+  }
+  lastSummary = { root, name, status, statusText, text, error };
+  activeSummary = null;
+  syncSummaryView();
+  const onMemory = Boolean(summaryUi && summaryUi.currentRoot() === root);
+  if (status !== 'completed' || error) message(statusText, error);
+  if (onMemory && status === 'completed') {
+    Promise.resolve().then(() => summaryUi.reload?.()).catch(reloadError => message('刷新记忆列表失败：' + String(reloadError), true));
+  }
+}
+
+if (summaryBannerCancel) summaryBannerCancel.addEventListener('click', () => { cancelActiveSummary(); });
 
 async function rpc(method, params = {}) {
   try {
@@ -107,6 +224,8 @@ async function memory(turn, options = {}) {
   const overview = await rpc('manager.overview');
   const paths = await rpc('manager.paths.get');
   if (turn !== generation) return;
+  // 总述任务在模块级存活；返回记忆页时保持目标任务可见，避免跨项目串状态。
+  if (activeSummary) projectFilter = activeSummary.root;
   const project = projects(overview);
   const filterPath = input('', { placeholder: '例如 src/main.rs' });
   const results = node('div', { class: 'collection' });
@@ -167,6 +286,7 @@ async function memory(turn, options = {}) {
   project.addEventListener('change', () => {
     projectFilter = project.value;
     summary.disabled = !project.value;
+    syncSummaryView();
     load().catch(error => message(String(error), true));
   });
   filterPath.addEventListener('keydown', event => {
@@ -174,48 +294,59 @@ async function memory(turn, options = {}) {
   });
 
   const summaryOutput = node('div', { class: 'stack', hidden: true });
+  const summaryTarget = muted('');
   const summaryText = raw('');
   const summaryStatus = muted('正在准备项目上下文…');
-  const cancel = button('停止生成', () => invoke('cancel_project_summary'), { cancellable: true });
-  summaryOutput.append(summaryStatus, summaryText, actions(cancel));
+  const cancel = node('button', { type: 'button' }, '停止生成');
+  cancel.addEventListener('click', () => { cancelActiveSummary(); });
+  cancel.hidden = true;
+  summaryOutput.append(summaryTarget, summaryStatus, summaryText, actions(cancel));
   const summary = button('建立/更新项目知识框架', async () => {
-    summaryOutput.hidden = false;
-    cancel.hidden = true;
-    project.disabled = true;
-    summaryText.textContent = '';
-    summaryStatus.textContent = '正在准备项目上下文…';
+    if (activeSummary) {
+      message(`正在生成「${activeSummary.name}」的项目总述，请等待完成或先点击“停止生成”。`);
+      syncSummaryView();
+      return;
+    }
+    if (!project.value) {
+      message('请先选择项目。', true);
+      return;
+    }
+    const root = project.value;
+    const target = overview.projects.find(entry => entry.root === root);
+    projectFilter = root;
+    activeSummary = {
+      root,
+      name: target?.name || displayPath(root),
+      statusText: '正在准备项目上下文…',
+      text: '',
+      cancelRequested: false
+    };
+    lastSummary = null;
+    syncSummaryView();
     const progress = new Channel();
     progress.onmessage = reply => {
+      if (!activeSummary || activeSummary.root !== root) return;
       if (reply.type === 'text') {
-        cancel.hidden = false;
-        summaryText.textContent += reply.data.delta ?? '';
-        summaryStatus.textContent = '正在写入项目总述…';
+        activeSummary.text += reply.data.delta ?? '';
+        activeSummary.statusText = '正在写入项目总述…';
       }
-      if (reply.type === 'status') summaryStatus.textContent = reply.data.message ?? '';
+      if (reply.type === 'status' && reply.data?.message) {
+        activeSummary.statusText = reply.data.message;
+        if (reply.data.failed) activeSummary.failureMessage = reply.data.message;
+      }
       if (reply.type === 'result' && reply.data?.accepted) {
-        cancel.hidden = false;
-        summaryStatus.textContent = '正在等待模型响应…';
+        activeSummary.statusText = '正在等待模型响应…';
       }
+      syncSummaryView();
     };
+    let completed = null;
+    let failure = null;
     try {
-      const completed = await invoke('project_summary', { root: project.value, progress });
-      if (turn !== generation) return;
-      if (completed.status === 'cancelled') summaryStatus.textContent = '已取消。';
-      else if (completed.status === 'failed') {
-        summaryStatus.textContent = '项目总述生成失败。';
-        message(summaryStatus.textContent, true);
-      }
-      else {
-        summaryStatus.textContent = completed.frameworkPath ? '项目知识框架已保存到记忆和文件：' + completed.frameworkPath : '项目分析已保存到记忆；知识框架文件未生成，请核对上方错误。';
-        await load();
-      }
+      completed = await invoke('project_summary', { root, progress });
     } catch (error) {
-      summaryStatus.textContent = String(error);
-      throw error;
-    } finally {
-      cancel.hidden = true;
-      project.disabled = false;
+      failure = String(error);
     }
+    finishSummary(root, completed, failure);
   });
   summary.disabled = !project.value;
   const chooseProject = button('选择项目', async () => {
@@ -232,16 +363,20 @@ async function memory(turn, options = {}) {
     showSources();
   }
   function showSources() {
-    sources.replaceChildren(...(paths.knowledgeSources ?? []).map(path => node('li', {}, actions(code(path),
-      button('移除路径', () => savePaths({ ...paths, knowledgeSources: paths.knowledgeSources.filter(entry => entry !== path) }))))));
-    teaching.replaceChildren(...(paths.teachingFiles ?? []).map(path => node('li', {}, actions(code(path),
-      button('移除路径', () => savePaths({ ...paths, teachingFiles: paths.teachingFiles.filter(entry => entry !== path) }))))));
-    exportTarget.textContent = paths.exportDir ?? '使用默认导出目录';
+    sources.replaceChildren(...(paths.knowledgeSources ?? []).map(path => node('li', {}, actions(code(displayPath(path)),
+      button('移除路径', () => savePaths({ ...paths, knowledgeSources: (paths.knowledgeSources ?? []).filter(entry => entry !== path) }))))));
+    teaching.replaceChildren(...(paths.teachingFiles ?? []).map(path => node('li', {}, actions(code(displayPath(path)),
+      button('移除路径', () => savePaths({ ...paths, teachingFiles: (paths.teachingFiles ?? []).filter(entry => entry !== path) }))))));
+    exportTarget.textContent = paths.exportDir ? displayPath(paths.exportDir) : '使用默认导出目录';
   }
   async function importPaths(selected) {
     if (!selected.length) return;
     const result = await rpc('memory.import', { paths: selected, ...byProject(project.value) });
-    await savePaths({ ...paths, knowledgeSources: Array.from(new Set([...(paths.knowledgeSources ?? []), ...selected])) });
+    // 选择器返回的路径可能与已保存的规范路径写法不同，交给后台 canonicalize 后去重，
+    // 这里不再用原始路径做 Set 拼接；savePaths 会采用后台返回的规范结果。
+    const existing = paths.knowledgeSources ?? [];
+    // “重新索引已选资料”传入的就是现有数组，直接沿用，避免把同一批路径重复送两遍触发数量上限。
+    await savePaths({ ...paths, knowledgeSources: selected === existing ? existing : [...existing, ...selected] });
     await load();
     message(['已索引 ' + result.imported + ' 份资料。', result.truncated && '达到本次索引上限。', ...(result.warnings ?? [])].filter(Boolean).join('\n'));
   }
@@ -264,8 +399,9 @@ async function memory(turn, options = {}) {
       const out = await rpc('memory.export', byProject(project.value));
       message((out.paths ?? []).join('\n') + (out.truncated ? '\n达到本次导出上限。' : ''));
     })),
-    field('共享数据目录', code(paths.dataDir ?? overview.dataDir))
+    field('共享数据目录', code(displayPath(paths.dataDir ?? overview.dataDir)))
   );
+  if (activeSummary) project.value = activeSummary.root;
   page.replaceChildren(
     heading('知识与记忆', overview.noteCount + ' 条记忆 · ' + overview.projects.length + ' 个项目',
       button('刷新', () => navigate('memory')), chooseProject, summary),
@@ -273,6 +409,18 @@ async function memory(turn, options = {}) {
       row(field('项目', project), field('文件路径', filterPath), button('筛选', () => load())),
       node('div', { class: 'split' }, section('记忆列表', results, more), detail))
   );
+  summaryUi = {
+    output: summaryOutput,
+    target: summaryTarget,
+    status: summaryStatus,
+    text: summaryText,
+    cancel,
+    start: summary,
+    project,
+    currentRoot: () => project.value,
+    reload: () => load()
+  };
+  syncSummaryView();
   await load(false, options.selectedId);
 }
 
@@ -396,11 +544,20 @@ async function connections(turn) {
     page.replaceChildren(heading('需要重启后台', '检测到旧后台。请关闭管理器与使用伴读的 VS Code 窗口，等待约 30 秒，再从新版入口打开；已有资料与密钥会保留。'));
     return;
   }
+  let projectOverview = null;
+  let projectOverviewError = '';
+  try {
+    projectOverview = await rpc('manager.overview');
+  } catch (error) {
+    projectOverviewError = String(error);
+  }
+  if (turn !== generation) return;
   let editing = '';
   let draft = structuredClone(config);
   draft.connections ??= [];
   draft.roleBindings ??= { project: null, daily: null };
   draft.workbuddy ??= {enabled:false,autoCheckin:false,dshDataDir:''};
+  draft.projectPolicies ??= {};
   let modelCatalog = { qoder: [] };
   const roleDraft = { ...draft.roleBindings };
   const roleProviders = Object.fromEntries(Object.entries(roleDraft).map(([role, choice]) => [role, providerKey(choice)]));
@@ -411,15 +568,22 @@ async function connections(turn) {
     const result = await rpc('usage', { refresh });
     if (turn !== generation) return;
     const reading = result.qoder;
-    const remaining = (value, total, used) => value ?? (typeof total === 'number' && typeof used === 'number' ? Math.max(0, total - used) : '未知');
-    quota.replaceChildren(
-      reading ? muted(`套餐剩余 ${remaining(reading.planRemaining, reading.planTotal, reading.planUsed)} · 叠加包剩余 ${remaining(reading.addOnRemaining, reading.addOnTotal, reading.addOnUsed)} credits${reading.orgRemaining == null ? '' : ' · 企业包剩余 ' + reading.orgRemaining}`) : muted('还没有账户额度读数。'),
+    const remaining = (value, total, used) => {
+      if (value != null) return money(value, 'credits');
+      if (typeof total === 'number' && typeof used === 'number') return money(Math.max(0, total - used), 'credits');
+      return '未知';
+    };
+    quota.replaceChildren(...[
+      reading ? muted(`套餐剩余 ${remaining(reading.planRemaining, reading.planTotal, reading.planUsed)} · 叠加包剩余 ${remaining(reading.addOnRemaining, reading.addOnTotal, reading.addOnUsed)}${reading.orgRemaining == null ? '' : ' · 企业包剩余 ' + money(reading.orgRemaining, 'credits')}`) : muted('还没有账户额度读数。'),
       reading ? muted((reading.source === 'manual' ? '手动记录' : 'Qoder 账户读数') + ' · ' + (reading.timestamp ?? '')) : null,
       result.qoderError ? muted(result.qoderError) : null,
       button('刷新 Qoder 剩余积分', () => loadQuota(true)),
-      muted('查询不启动模型任务。参考倍率来自实时目录，不等于每次请求固定扣分；实际消耗在完成后读取。'));
+      muted('查询不启动模型任务。参考倍率来自实时目录，不等于每次请求固定扣分；实际消耗在完成后读取。')
+    ].filter(Boolean));
     const rows = (result.ledger?.byModel ?? []).filter(item => item.provider === 'qoder');
-    if (rows.length) quota.append(muted('本应用按所选模型的实际结算：' + rows.map(item => item.model + ' ' + item.spent + ' credits（未知 ' + item.unknownRequests + ' 次）').join('；')));
+    if (rows.length) quota.append(muted('按所选模型估算结算：' + rows.map(item => item.model + ' ' + money(item.spent, item.unit || 'credits') + '（未知 ' + item.unknownRequests + ' 次）').join('；')));
+    const entries = (result.ledger?.entries ?? []).filter(item => item.provider === 'qoder');
+    if (entries.length) quota.append(muted('月度账本估算：' + entries.map(item => `${item.route} 已结算 ${money(item.spent, item.unit || 'credits')} · 未结算预占 ${money(item.reserved, item.unit || 'credits')}`).join('；')));
   }
 
   function options() {
@@ -434,6 +598,13 @@ async function connections(turn) {
     draft = latest;
     Object.assign(keyStatus, latestKeys);
     message('AI 连接设置已保存。');
+  }
+  function budgetLimit(control) {
+    if (control.validity?.badInput) throw new Error('预算请输入非负数字，或留空表示不限制');
+    if (control.value === '') return null;
+    const value = Number(control.value);
+    if (!Number.isFinite(value) || value < 0 || control.validity?.rangeUnderflow) throw new Error('预算请输入非负数字，或留空表示不限制');
+    return value;
   }
   function renderRoles() {
     const entries = options();
@@ -511,12 +682,17 @@ async function connections(turn) {
     const prices = node('div', { class: 'stack' });
     const rows = [];
     const addModel = (id = '', price = {}) => {
-      const entry = { model: input(id), input: input(price.inputPerMillion, { type: 'number', min: 0, step: 'any' }), output: input(price.outputPerMillion, { type: 'number', min: 0, step: 'any' }) };
-      const form = row(field('模型 ID', entry.model), field('输入/百万 tokens', entry.input), field('输出/百万 tokens', entry.output), button('移除模型', () => { rows.splice(rows.indexOf(entry), 1); form.remove(); }));
+      const entry = {
+        model: input(id),
+        input: input(price.inputPerMillion, { type: 'number', min: 0, step: 'any' }),
+        output: input(price.outputPerMillion, { type: 'number', min: 0, step: 'any' }),
+        cacheHit: input(price.cacheHitPerMillion, { type: 'number', min: 0, step: 'any' })
+      };
+      const form = row(field('模型 ID', entry.model), field('输入/百万 tokens', entry.input), field('输出/百万 tokens', entry.output), field('缓存命中/百万 tokens', entry.cacheHit), button('移除模型', () => { rows.splice(rows.indexOf(entry), 1); form.remove(); }));
       rows.push(entry); prices.append(form);
     };
     const configured = { ...(record.modelPrices ?? {}) };
-    if (record.model && !configured[record.model]) configured[record.model] = { inputPerMillion: record.inputPerMillion, outputPerMillion: record.outputPerMillion };
+    if (record.model && !configured[record.model]) configured[record.model] = { inputPerMillion: record.inputPerMillion, outputPerMillion: record.outputPerMillion, cacheHitPerMillion: record.cacheHitPerMillion };
     for (const [id, price] of Object.entries(configured)) addModel(id, price);
     if (!rows.length) addModel();
     const currency = input(record.currency ?? 'USD', { maxlength: 12 });
@@ -536,44 +712,75 @@ async function connections(turn) {
       muted('每个模型分别填写单价；空白价格不会按免费处理。保存连接保留现有项目/日常角色，角色切换在上方单独保存。'),
       compatible,
       actions(button('保存连接', async () => {
-        const records = rows.map(entry => [entry.model.value.trim(), { inputPerMillion: entry.input.value === '' ? null : Number(entry.input.value), outputPerMillion: entry.output.value === '' ? null : Number(entry.output.value) }]).filter(([id]) => id);
+        const rate = value => value === '' ? null : Number(value);
+        const records = rows.map(entry => [entry.model.value.trim(), {
+          inputPerMillion: rate(entry.input.value),
+          outputPerMillion: rate(entry.output.value),
+          cacheHitPerMillion: rate(entry.cacheHit.value)
+        }]).filter(([id]) => id);
         if (new Set(records.map(([id]) => id)).size !== records.length) throw new Error('同一连接内的模型 ID 不能重复。');
         const modelPrices = Object.fromEntries(records);
-        if (!Object.hasOwn(modelPrices, model.value.trim())) throw new Error('请为默认模型添加价格条目。');
+        const defaultModel = model.value.trim();
+        if (!Object.hasOwn(modelPrices, defaultModel)) throw new Error('请为默认模型添加价格条目。');
         const saved = {
           id: record.id || crypto.randomUUID(),
           name: name.value.trim(),
           protocol: protocol.value,
           baseUrl: base.value.trim(),
-          model: model.value.trim(),
+          model: defaultModel,
           allowUnknownPricing: unknown.checked,
-          models: [...new Set([...(record.models ?? []), ...Object.keys(modelPrices)])], modelPrices,
-          inputPerMillion: modelPrices[model.value.trim()].inputPerMillion,
-          outputPerMillion: modelPrices[model.value.trim()].outputPerMillion,
+          // 只保留当前编辑器里的模型，不再累积旧的 record.models，避免已移除模型继续出现在角色绑定中。
+          models: [...new Set([defaultModel, ...Object.keys(modelPrices)].filter(Boolean))], modelPrices,
+          inputPerMillion: modelPrices[defaultModel].inputPerMillion,
+          outputPerMillion: modelPrices[defaultModel].outputPerMillion,
+          cacheHitPerMillion: modelPrices[defaultModel].cacheHitPerMillion ?? null,
           currency: currency.value.trim(),
           legacyMaxTokens: protocol.value === 'chatCompletions' && legacyMaxTokens.checked,
           omitStreamOptions: protocol.value === 'chatCompletions' && omitStreamOptions.checked
         };
         if (!saved.name || !saved.model || !saved.baseUrl) throw new Error('请填写连接名称、服务地址和模型。');
+        const clearedRoles = [];
         await saveConfig(latest => {
           const index = latest.connections.findIndex(candidate => candidate.id === saved.id);
           if (index === -1) latest.connections.push(saved);
           else latest.connections[index] = saved;
+          for (const [role, title] of [['project', '项目规划与知识框架'], ['daily', '日常伴读与追问']]) {
+            if (latest.roleBindings[role]?.provider === 'api' && latest.roleBindings[role].route === saved.id && !saved.models.includes(latest.roleBindings[role].model)) {
+              latest.roleBindings[role] = null;
+            }
+            const draftChoice = roleDraft[role];
+            if (draftChoice?.provider === 'api' && draftChoice.route === saved.id && !saved.models.includes(draftChoice.model)) {
+              roleDraft[role] = null;
+              roleProviders[role] = '';
+              if (!clearedRoles.includes(title)) clearedRoles.push(title);
+            }
+          }
         });
         editing = saved.id;
         render();
+        if (clearedRoles.length) message('连接已保存；以下角色使用的模型已被移除，请重新选择并保存角色：' + clearedRoles.join('、'));
       }, { primary: true }), button('取消编辑', () => { editing = ''; render(); }),
       record.id && button('删除连接', async () => {
         if (!window.confirm('删除「' + record.name + '」并解除引用它的角色绑定？')) return;
+        const clearedRoles = [];
         await saveConfig(latest => {
           latest.connections = latest.connections.filter(candidate => candidate.id !== record.id);
           for (const role of ['project', 'daily']) {
             const choice = latest.roleBindings[role];
             if (choice?.provider === 'api' && choice.route === record.id) latest.roleBindings[role] = null;
+            // 草稿同样指向被删连接时清空，否则之后点“保存角色”会把旧 API 绑定写回去。
+            const draftChoice = roleDraft[role];
+            if ((draftChoice?.provider === 'api' && draftChoice.route === record.id) || roleProviders[role] === 'api:' + record.id) {
+              roleDraft[role] = null;
+              roleProviders[role] = '';
+              const title = role === 'project' ? '项目规划与知识框架' : '日常伴读与追问';
+              if (!clearedRoles.includes(title)) clearedRoles.push(title);
+            }
           }
         });
         editing = '';
         render();
+        if (clearedRoles.length) message('连接已删除；以下角色草稿已清空，请重新选择：' + clearedRoles.join('、'));
       })),
       record.id && keyEditor('api:' + record.id)
     );
@@ -589,13 +796,18 @@ async function connections(turn) {
     const prices = node('div', { class: 'stack' });
     const rows = [];
     const addModel = (model = '', price = {}) => {
-      const entry = { model: input(model), input: input(price.inputPerMillion, { type: 'number', min: 0, step: 'any' }), output: input(price.outputPerMillion, { type: 'number', min: 0, step: 'any' }) };
-      const form = row(field('模型 ID', entry.model), field('输入/百万 tokens', entry.input), field('输出/百万 tokens', entry.output), button('移除模型', () => { rows.splice(rows.indexOf(entry), 1); form.remove(); }));
+      const entry = {
+        model: input(model),
+        input: input(price.inputPerMillion, { type: 'number', min: 0, step: 'any' }),
+        output: input(price.outputPerMillion, { type: 'number', min: 0, step: 'any' }),
+        cacheHit: input(price.cacheHitPerMillion, { type: 'number', min: 0, step: 'any' })
+      };
+      const form = row(field('模型 ID', entry.model), field('输入/百万 tokens', entry.input), field('输出/百万 tokens', entry.output), field('缓存命中/百万 tokens', entry.cacheHit), button('移除模型', () => { rows.splice(rows.indexOf(entry), 1); form.remove(); }));
       rows.push(entry);
       prices.append(form);
     };
     const configured = { ...(settings.modelPrices ?? {}) };
-    if (settings.model && !configured[settings.model]) configured[settings.model] = { inputPerMillion: settings.inputPerMillion, outputPerMillion: settings.outputPerMillion };
+    if (settings.model && !configured[settings.model]) configured[settings.model] = { inputPerMillion: settings.inputPerMillion, outputPerMillion: settings.outputPerMillion, cacheHitPerMillion: settings.cacheHitPerMillion };
     for (const [model, price] of Object.entries(configured)) addModel(model, price);
     return node('article', { class: 'stack' },
       node('h3', {}, route === 'official' ? 'DeepSeek 官方 · 一份密钥，多个模型' : 'DeepSeek 中转'),
@@ -618,13 +830,18 @@ async function connections(turn) {
       })),
       route === 'official' && muted('参考配置核对于2026-12-06，采用官方高峰、输入未命中缓存的美元单价作保守估算，可自行修改。实际费用受时段、缓存等影响，以官方账单为准。不会自动查询账户或产生模型调用。'),
       button('保存地址、模型与价格', async () => {
-        const records = rows.map(entry => [entry.model.value.trim(), { inputPerMillion: entry.input.value === '' ? null : Number(entry.input.value), outputPerMillion: entry.output.value === '' ? null : Number(entry.output.value) }]).filter(([model]) => model);
+        const rate = value => value === '' ? null : Number(value);
+        const records = rows.map(entry => [entry.model.value.trim(), {
+          inputPerMillion: rate(entry.input.value),
+          outputPerMillion: rate(entry.output.value),
+          cacheHitPerMillion: rate(entry.cacheHit.value)
+        }]).filter(([model]) => model);
         if (new Set(records.map(([model]) => model)).size !== records.length) throw new Error('同一连接内的模型 ID 不能重复。');
         const modelPrices = Object.fromEntries(records);
         const model = defaultModel.value.trim() || records[0]?.[0] || '';
         if (model && !Object.hasOwn(modelPrices, model)) throw new Error('请先为默认模型添加对应的价格条目。');
         await saveConfig(latest => {
-          latest.routes[route] = { ...latest.routes[route], baseUrl: base.value.trim(), currency: currency.value.trim(), model, modelPrices, thinkingEffort: thinking.value, allowUnknownPricing: route === 'relay' && unknown.checked, inputPerMillion: modelPrices[model]?.inputPerMillion ?? null, outputPerMillion: modelPrices[model]?.outputPerMillion ?? null };
+          latest.routes[route] = { ...latest.routes[route], baseUrl: base.value.trim(), currency: currency.value.trim(), model, modelPrices, thinkingEffort: thinking.value, allowUnknownPricing: route === 'relay' && unknown.checked, inputPerMillion: modelPrices[model]?.inputPerMillion ?? null, outputPerMillion: modelPrices[model]?.outputPerMillion ?? null, cacheHitPerMillion: modelPrices[model]?.cacheHitPerMillion ?? null };
         });
         render();
       }, { primary: true }),
@@ -638,10 +855,12 @@ async function connections(turn) {
     const result = node('div', {class:'stack',role:'status'});
     async function inspect(region, operation) {
       const value = await rpc('workbuddy', {region,operation});
-      result.replaceChildren(muted(value.loggedIn === false ? value.error : `${region === 'cn' ? '国内版' : '国际版'}：剩余 ${value.remaining ?? '未知'} credits`),
+      result.replaceChildren(...[
+        muted(value.loggedIn === false ? value.error : `${region === 'cn' ? '国内版' : '国际版'}：剩余 ${value.remaining == null ? '未知' : money(value.remaining, 'credits')}`),
         value.checkin ? muted(value.checkin.todayCheckedIn ? '上游确认今日已签到' : value.checkin.active ? '今日尚未签到' : '当前没有可领取的签到活动') : null,
-        value.checkin?.claimedCredit == null ? null : muted('本次实际领取 ' + value.checkin.claimedCredit + ' credits'),
-        value.checkinError ? muted(value.checkinError) : null);
+        value.checkin?.claimedCredit == null ? null : muted('本次实际领取 ' + money(value.checkin.claimedCredit, 'credits')),
+        value.checkinError ? muted(value.checkinError) : null
+      ].filter(Boolean));
     }
     return section('WorkBuddy 模型与积分',
       field('启用 WorkBuddy（需要现有 Node.js 20+ 与 WorkBuddy 登录）', enabled),
@@ -660,6 +879,63 @@ async function connections(turn) {
       actions(button('查询国内模型与积分', async () => { await inspect('cn','inspect'); await loadModels(); }),
         button('查询国际模型与积分', async () => { await inspect('global','inspect'); await loadModels(); }),
         button('领取今日国内签到', () => inspect('cn','checkin'))), result);
+  }
+  const policyCard = node('section', { class: 'card stack' });
+  const policyDraft = {};
+  // 兼容历史数据：项目列表与策略键可能一个带 \\?\ 前缀、一个不带；优先沿用已有键，避免写出重复策略。
+  function policyRootKey(root, policies) {
+    if (Object.hasOwn(policies, root)) return root;
+    if (root.startsWith('\\\\?\\')) {
+      const bare = root.slice(4);
+      if (Object.hasOwn(policies, bare)) return bare;
+    } else {
+      const prefixed = '\\\\?\\' + root;
+      if (Object.hasOwn(policies, prefixed)) return prefixed;
+    }
+    return root;
+  }
+  function renderPolicies(saved = false) {
+    const content = [node('h2', {}, '项目访问策略')];
+    if (projectOverviewError) {
+      content.push(muted('项目列表读取失败：' + projectOverviewError + '。项目访问策略暂不可编辑，其他连接设置不受影响。'));
+      policyCard.replaceChildren(...content);
+      return;
+    }
+    const list = (projectOverview?.projects ?? []).filter(project => typeof project?.root === 'string' && project.root);
+    if (!list.length) {
+      content.push(muted('暂无可设置访问策略的项目。建立对话或生成项目总述后，可在这里设置。'));
+      policyCard.replaceChildren(...content);
+      return;
+    }
+    const fields = node('div', { class: 'stack' });
+    const rows = [];
+    for (const project of list) {
+      const root = project.root;
+      const key = policyRootKey(root, draft.projectPolicies ?? {});
+      const current = Object.hasOwn(policyDraft, key) ? policyDraft[key] : (draft.projectPolicies?.[key] ?? 'normal');
+      const control = select([['normal', '正常（允许已配置通道）'], ['officialOnly', '仅官方通道'], ['localOnly', '仅本地处理']], current);
+      control.addEventListener('change', () => { policyDraft[key] = control.value; });
+      const label = node('div', { class: 'stack' }, node('strong', {}, project.name || displayPath(root)), code(displayPath(root)));
+      fields.append(row(field('项目', label), field('访问策略', control)));
+      rows.push({ key, control });
+    }
+    content.push(
+      muted('按项目限制可使用的 AI 通道；仅官方通道只允许 DeepSeek 官方，仅本地处理在接入本地模型前会拒绝请求。'),
+      fields,
+      actions(button('保存项目访问策略', async () => {
+        await saveConfig(latest => {
+          // 以最新的 projectPolicies 为底，只覆盖当前展示的项目，保留已失效/未展示的旧键。
+          const policies = { ...(latest.projectPolicies ?? {}) };
+          for (const entry of rows) policies[entry.key] = entry.control.value;
+          latest.projectPolicies = policies;
+        });
+        for (const key of Object.keys(policyDraft)) delete policyDraft[key];
+        message('项目访问策略已保存。');
+        renderPolicies(true);
+      }, { primary: true }))
+    );
+    if (saved) content.push(muted('项目访问策略已保存。'));
+    policyCard.replaceChildren(...content);
   }
   function render() {
     roleSection = node('section', { class: 'card stack' });
@@ -680,7 +956,9 @@ async function connections(turn) {
         actions(button('保存生成设置', async () => {
           const maxOutputTokens = Number(outputTokens.value);
           if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 65536) throw new Error('回答长度须为 1 到 65536 的整数。');
-          await saveConfig(latest => { latest.maxOutputTokens = maxOutputTokens; latest.dailyLimit = dailyBudget.value === '' ? null : Number(dailyBudget.value); latest.monthlyLimit = monthlyBudget.value === '' ? null : Number(monthlyBudget.value); });
+          const dailyLimit = budgetLimit(dailyBudget);
+          const monthlyLimit = budgetLimit(monthlyBudget);
+          await saveConfig(latest => { latest.maxOutputTokens = maxOutputTokens; latest.dailyLimit = dailyLimit; latest.monthlyLimit = monthlyLimit; });
           render();
         }), button('不限制金额', async () => {
           await saveConfig(latest => { latest.dailyLimit = null; latest.monthlyLimit = null; });
@@ -706,6 +984,7 @@ async function connections(turn) {
           render();
         })), quota),
       workbuddyEditor(),
+      policyCard,
       section('已有 DeepSeek 连接',
         ['official', 'relay'].map(deepseekEditor)),
       section('导入 OpenCode',
@@ -733,6 +1012,7 @@ async function connections(turn) {
         }),
         imported)
     );
+    renderPolicies();
   }
   render();
   page.replaceChildren(heading('AI 连接', '管理模型接口、凭据和项目分工。测试仅查询模型列表。', button('刷新', () => navigate('connections'))), body);
@@ -798,6 +1078,7 @@ async function setup(turn) {
 const views = { memory, conversations, connections, setup };
 async function navigate(name) {
   const current = ++generation;
+  summaryUi = null;
   document.getElementById('cover').hidden = name !== 'memory';
   for (const control of nav) {
     if (control.dataset.page === name) control.setAttribute('aria-current', 'page');
@@ -806,6 +1087,7 @@ async function navigate(name) {
   message('');
   page.replaceChildren(muted('正在读取…'));
   page.setAttribute('aria-busy', 'true');
+  syncSummaryView();
   try {
     await views[name](current);
     if (name === 'memory' && current === generation) {
@@ -845,7 +1127,7 @@ invoke('runtime_flags').then(async flags => {
   await navigate('memory');
   if (!startupCheck) {
     invoke('startup_services').then(result => {
-      if (result.checkin?.claimedCredit != null) message('WorkBuddy 今日签到已领取 ' + result.checkin.claimedCredit + ' credits。');
+      if (result.checkin?.claimedCredit != null) message('WorkBuddy 今日签到已领取 ' + money(result.checkin.claimedCredit, 'credits') + '。');
       else if (result.checkinError) message(result.checkinError, true);
       else if (result.loggedIn === false) message('WorkBuddy 自动签到未执行：请先在官方客户端或原插件中登录。');
     }).catch(() => message('WorkBuddy 启动检查未完成，可在 AI 连接中重试。', true));

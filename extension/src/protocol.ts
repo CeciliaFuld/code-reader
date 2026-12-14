@@ -79,6 +79,10 @@ export interface Done {
   saved?: boolean;
   quizError?: string;
   correct?: boolean | null;
+  frameworkPath?: string | null;
+  // 项目总览已生成但知识框架/记忆摘录未写入时，由后台在 done 中带回，不能被“已保存”文案覆盖。
+  frameworkError?: string | null;
+  memoryError?: string | null;
 }
 export interface Reveal { answer: string; rubric: string | string[] }
 export interface HistoryItem extends FileTarget {
@@ -143,9 +147,11 @@ export interface RouteConfig {
   model: string;
   inputPerMillion: number | null;
   outputPerMillion: number | null;
+  // 缓存命中单价为可选项；未配置时后台按原保守口径估算，不影响模型是否可选。
+  cacheHitPerMillion?: number | null;
   currency: string;
   omitStreamOptions?: boolean;
-  modelPrices?: Record<string, { inputPerMillion: number | null; outputPerMillion: number | null }>;
+  modelPrices?: Record<string, { inputPerMillion: number | null; outputPerMillion: number | null; cacheHitPerMillion?: number | null }>;
 }
 export interface ApiConnection extends RouteConfig {
   models?: string[];

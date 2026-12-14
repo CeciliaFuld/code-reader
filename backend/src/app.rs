@@ -104,6 +104,19 @@ fn canonical_root(root: &str) -> Result<String> {
         .to_string_lossy()
         .to_string())
 }
+/// 校验扩展上报的项目相对路径（刷新后归档已删除文件的对话用）。
+/// 与 conversations::relative_path 等价，但拒绝反斜杠而不是替换，避免把别名路径当成项目内文件。
+fn safe_relative_path(path: &str) -> Option<&str> {
+    let safe = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    safe.then_some(path)
+}
 fn number_arg(params: &Value, key: &str, default: usize) -> usize {
     params[key]
         .as_u64()
@@ -126,6 +139,14 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// 项目策略的键统一成规范路径，避免同一目录的别名绕过限制；
 /// 已经无法解析的路径按原样保留并回报，不让一个过期键把整份设置的保存失败。
 /// 保留原键仍然有效力：请求只在项目目录可访问时才会走到策略比对。
+fn policy_rank(policy: &str) -> u8 {
+    match policy {
+        "localOnly" => 2,
+        "officialOnly" => 1,
+        _ => 0,
+    }
+}
+
 fn active_policies(
     policies: &HashMap<String, String>,
 ) -> (HashMap<String, String>, Vec<String>) {
@@ -134,11 +155,22 @@ fn active_policies(
     for (root, policy) in policies {
         match canonical_root(root) {
             Ok(canonical) => {
-                active.insert(canonical, policy.clone());
+                // 两个别名指向同一项目时保留更严格的策略，避免映射顺序把 localOnly 降成 normal。
+                let keep_existing = active
+                    .get(&canonical)
+                    .is_some_and(|existing: &String| policy_rank(existing) >= policy_rank(policy));
+                if !keep_existing {
+                    active.insert(canonical, policy.clone());
+                }
             }
             Err(_) => {
                 warnings.push(format!("项目策略路径当前无法访问，已按原样保留：{root}"));
-                active.insert(root.clone(), policy.clone());
+                let keep_existing = active
+                    .get(root)
+                    .is_some_and(|existing: &String| policy_rank(existing) >= policy_rank(policy));
+                if !keep_existing {
+                    active.insert(root.clone(), policy.clone());
+                }
             }
         }
     }
@@ -156,11 +188,14 @@ impl App {
             .open(dir.join("backend.lock"))?;
         fs2::FileExt::try_lock_exclusive(&instance_lock)
             .context("Code Reader后台已在另一个VSCode窗口运行，请在原窗口使用或关闭它后再试")?;
-        let config = if dir.join("settings.json").exists() {
+        let mut config: ProviderConfig = if dir.join("settings.json").exists() {
             serde_json::from_slice(&std::fs::read(dir.join("settings.json"))?)?
         } else {
             ProviderConfig::default()
         };
+        // 历史配置可能存了盘符/短路径等别名；启动时先统一成规范路径再校验。
+        // 当前无法访问的路径键按原样保留（active_policies 会保留并原样写回），不因过期键拒绝启动。
+        config.project_policies = active_policies(&config.project_policies).0;
         providers::validate_config(&config)?;
         let sessions = Sessions::open(&dir)?;
         Ok(Self {
@@ -185,6 +220,25 @@ impl App {
     }
     pub fn busy(&self) -> bool {
         self.model_gate.available_permits() == 0 || self.index_gate.available_permits() == 0
+    }
+    /// 是否还有已连接的后端客户端；非共享实例空闲退出时不能把仍有连接的窗口踢掉。
+    pub fn has_clients(&self) -> bool {
+        self.active_clients.load(Ordering::Acquire) > 0
+    }
+
+    /// 增量刷新后归档已从项目删除/改名文件的当前对话（历史保留）。
+    /// 只处理通过安全校验且确实已不存在的相对路径；不安全路径跳过，不拿来触碰对话记录。
+    fn archive_deleted_conversations(&self, root: &str, paths: &[String]) -> Result<()> {
+        let sessions = self.sessions.lock().unwrap();
+        for path in paths {
+            let Some(path) = safe_relative_path(path) else {
+                continue;
+            };
+            if !Path::new(root).join(path).exists() {
+                sessions.archive_deleted_file(root, path)?;
+            }
+        }
+        Ok(())
     }
 
     fn bundled_teaching_files(&self) -> Result<Vec<PathBuf>> {
@@ -290,20 +344,27 @@ impl App {
         Ok(requests)
     }
 
-    fn mark_pending_cancelled(&self, p: &Pending) {
+    /// 把待确认请求对应的会话写成终态（cancelled/failed）。
+    /// 保持既有语义：讲解写 status，评分写 gradeStatus；保存失败时提示用户。
+    fn mark_pending_status(&self, p: &Pending, status: &str) {
         let sessions = self.sessions.lock().unwrap();
         if let Ok(mut value) = sessions.get(&p.session_id) {
-            value[if p.grading { "gradeStatus" } else { "status" }] = json!("cancelled");
+            value[if p.grading { "gradeStatus" } else { "status" }] = json!(status);
             if sessions
                 .save(&p.session_id, value["root"].as_str().unwrap_or(""), &value)
                 .is_err()
             {
                 if let Some(tx) = p.output.as_ref() {
+                    let message = if status == "cancelled" {
+                        "请求已取消，但会话状态未能保存"
+                    } else {
+                        "请求已失败，但会话状态未能保存"
+                    };
                     send(
                         tx,
                         "",
                         "status",
-                        json!({"message":"请求已取消，但会话状态未能保存","historySaveFailed":true}),
+                        json!({"message":message,"historySaveFailed":true}),
                     );
                 }
             }
@@ -365,18 +426,35 @@ impl App {
             }
         }
         // 断连立即取消模型生成，避免后台无人阅读时继续消耗；禁止自动重发。
-        let mut requests = self.requests.lock().unwrap();
         connection.cancel();
         // 管理器与侧栏共用服务；断开一端只清理这一端的报价与取消状态。
-        requests.pending.retain(|_, pending| {
-            !pending
-                .output
-                .as_ref()
-                .is_some_and(|owner| owner.same_channel(&tx))
-        });
-        requests
-            .cancelled
-            .retain(|_, owner| !owner.same_channel(&tx));
+        // 先把待确认项从请求表摘除，再在锁外逐个写会话终态，避免持锁做数据库写入。
+        let disconnected: Vec<Pending> = {
+            let mut requests = self.requests.lock().unwrap();
+            let ids: Vec<String> = requests
+                .pending
+                .iter()
+                .filter(|(_, pending)| {
+                    pending
+                        .output
+                        .as_ref()
+                        .is_some_and(|owner| owner.same_channel(&tx))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let removed = ids
+                .into_iter()
+                .filter_map(|id| requests.pending.remove(&id))
+                .collect();
+            requests
+                .cancelled
+                .retain(|_, owner| !owner.same_channel(&tx));
+            removed
+        };
+        // 断连后用户已收不到 done，只能把会话从待确认改写成终态；锁外标记避免长时间持有请求锁。
+        for pending in disconnected {
+            self.mark_pending_status(&pending, "cancelled");
+        }
         output.abort();
     }
 
@@ -474,31 +552,36 @@ impl App {
             }
             "refresh" => {
                 let root = canonical_root(str_arg(&r.params, "root")?)?;
-                if !self.indexed.lock().unwrap().contains(&root) {
-                    send(tx, &r.id, "result", json!({"deferred":true}));
-                    return Ok(());
-                }
                 let paths: Vec<String> =
                     serde_json::from_value(r.params.get("paths").cloned().context("缺少paths")?)?;
                 if paths.len() > 256 {
                     bail!("变更超过256个文件，请手动重建索引");
                 }
+                if !self.indexed.lock().unwrap().contains(&root) {
+                    // 增量刷新因尚未建索引而延后时，已删除/改名的文件仍要归档当前对话：
+                    // 否则同名文件重新出现会继承旧对话历史。
+                    self.archive_deleted_conversations(&root, &paths)?;
+                    send(tx, &r.id, "result", json!({"deferred":true}));
+                    return Ok(());
+                }
                 let _permit = self.index_gate.acquire().await?;
                 let dir = self.dir.clone();
                 let project = root.clone();
+                let refresh_paths = paths.clone();
                 let report = tokio::task::spawn_blocking(move || {
                     index::refresh_paths(
                         Path::new(&root),
                         &dir,
-                        &paths,
+                        &refresh_paths,
                         &index::IndexLimits::default(),
                     )
                 })
                 .await??;
-                self.sessions
-                    .lock()
-                    .unwrap()
-                    .invalidate_from_index(&self.dir, &project)?;
+                {
+                    let sessions = self.sessions.lock().unwrap();
+                    sessions.invalidate_from_index(&self.dir, &project)?;
+                }
+                self.archive_deleted_conversations(&project, &paths)?;
                 send(tx, &r.id, "result", serde_json::to_value(report)?);
             }
             "function" => {
@@ -700,8 +783,48 @@ impl App {
             }
             "approve" => {
                 let id = str_arg(&r.params, "requestId")?.to_owned();
-                let (pending, permit, cancel) = {
+                // 第一段锁内：校验所有权/取消；过期报价在这里摘除，稍后在锁外写终态。
+                // 注意不能先摘除再检查模型是否忙，否则忙时 pending 被丢掉，用户既不能重试也不能取消。
+                let expired = {
                     let mut requests = self.requests.lock().unwrap();
+                    ensure!(!connection.is_cancelled(), "连接已关闭");
+                    ensure!(
+                        requests
+                            .pending
+                            .get(&id)
+                            .and_then(|p| p.output.as_ref())
+                            .is_some_and(|owner| owner.same_channel(tx)),
+                        "报价不属于当前连接或已失效"
+                    );
+                    if requests
+                        .pending
+                        .get(&id)
+                        .is_some_and(|p| p.created.elapsed() > Duration::from_secs(300))
+                    {
+                        requests.pending.remove(&id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pending) = expired {
+                    self.mark_pending_status(&pending, "failed");
+                    send(
+                        tx,
+                        &id,
+                        "done",
+                        json!({"status":"failed","sessionId":pending.session_id}),
+                    );
+                    bail!("报价已过期，请重新提问");
+                }
+                // 忙时保留 pending 并直接报错，由用户稍后确认或取消。
+                let permit = self
+                    .model_gate
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| anyhow!("已有一个模型请求在运行，请等待或取消"))?;
+                let (pending, cancel) = {
+                    let mut requests = self.requests.lock().unwrap();
+                    // 取许可期间 pending 可能已被取消、断连或配置变更清理，需要重新确认所有权。
                     ensure!(!connection.is_cancelled(), "连接已关闭");
                     ensure!(
                         requests
@@ -715,27 +838,6 @@ impl App {
                         .pending
                         .remove(&id)
                         .context("报价已使用、已取消或不存在，请重新提问")?;
-                    if pending.created.elapsed() > Duration::from_secs(300) {
-                        send(
-                            tx,
-                            &id,
-                            "done",
-                            json!({"status":"failed","sessionId":pending.session_id}),
-                        );
-                        bail!("报价已过期，请重新提问");
-                    }
-                    let permit = match self.model_gate.clone().try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            send(
-                                tx,
-                                &id,
-                                "done",
-                                json!({"status":"failed","sessionId":pending.session_id}),
-                            );
-                            bail!("已有一个模型请求在运行，请等待或取消");
-                        }
-                    };
                     // 取消和断连使用同一把锁，因此任何时刻都能找到待确认项或其运行令牌。
                     let cancel = connection.child_token();
                     requests.running.insert(
@@ -746,7 +848,7 @@ impl App {
                             conversation_id: pending.conversation_id.clone(),
                         },
                     );
-                    (pending, permit, cancel)
+                    (pending, cancel)
                 };
                 send(tx, &r.id, "result", json!({"accepted":true,"requestId":id}));
                 let app = self.clone();
@@ -789,7 +891,7 @@ impl App {
                     .is_some_and(|owner| owner.same_channel(tx))
                 {
                     let pending = requests.pending.remove(id).expect("checked pending");
-                    self.mark_pending_cancelled(&pending);
+                    self.mark_pending_status(&pending, "cancelled");
                     send(
                         tx,
                         id,
@@ -938,13 +1040,18 @@ impl App {
                             paths.len() <= if name == "teachingFiles" { 4 } else { 32 },
                             "选择的资料路径过多"
                         );
+                        // 先规范化再保序去重：不同写法指向同一目录时只保存一次，避免重复读取模板/重复导入。
+                        let mut seen = HashSet::new();
                         let paths = paths
                             .into_iter()
                             .map(|p| {
                                 ensure!(Path::new(&p).is_absolute(), "资料路径需要绝对路径");
                                 Ok(std::fs::canonicalize(p)?.to_string_lossy().to_string())
                             })
-                            .collect::<Result<Vec<_>>>()?;
+                            .collect::<Result<Vec<_>>>()?
+                            .into_iter()
+                            .filter(|p| seen.insert(p.clone()))
+                            .collect::<Vec<_>>();
                         value[name] = json!(paths);
                     }
                 }
@@ -974,8 +1081,10 @@ impl App {
                 if !self.dir.join("settings.json").exists()
                     && source.join("settings.json").is_file()
                 {
-                    let config: ProviderConfig =
+                    let mut config: ProviderConfig =
                         serde_json::from_slice(&std::fs::read(source.join("settings.json"))?)?;
+                    // 旧配置里的项目策略键可能仍是别名路径；导入时同样先统一成规范路径再校验。
+                    config.project_policies = active_policies(&config.project_policies).0;
                     providers::validate_config(&config)?;
                     write_json(
                         &self.dir.join("settings.json"),
@@ -1334,7 +1443,7 @@ impl App {
         self.config_revision.fetch_add(1, Ordering::Relaxed);
         for (id, pending) in self.requests.lock().unwrap().pending.drain() {
             let tx = pending.output.as_ref().unwrap_or(tx);
-            self.mark_pending_cancelled(&pending);
+            self.mark_pending_status(&pending, "cancelled");
             send(
                 tx,
                 &id,
@@ -1387,7 +1496,8 @@ impl App {
                 true
             } else {
                 let tx = pending.output.as_ref().unwrap_or(tx);
-                self.mark_pending_cancelled(pending);
+                // 过期未确认的报价按 failed 收尾，与随后发送的 done failed 对齐。
+                self.mark_pending_status(pending, "failed");
                 send(
                     tx,
                     id,
@@ -1423,11 +1533,45 @@ impl App {
         Ok(())
     }
 
+    /// 生成入口：真正发出请求前返回的错误由这里兜底写会话终态。
     async fn generate(
         &self,
         id: &str,
         p: Pending,
         cancel: CancellationToken,
+        tx: &Sender,
+    ) -> Result<()> {
+        let result = self.run_generation(id, &p, &cancel, tx).await;
+        if result.is_err() {
+            // run_generation 只会在发出请求前返回 Err；把会话从 awaitingApproval/running 收敛为终态，
+            // 避免前端一直显示待确认/运行中。是否取消决定写 cancelled 还是 failed，与 spawn 的错误回报一致。
+            let status = if cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            self.mark_unsubmitted(&p, status);
+        }
+        result
+    }
+
+    /// 发出请求前失败（策略/预算/账本/保存等）时的会话终态兜底；保存失败只忽略，不掩盖原始错误。
+    fn mark_unsubmitted(&self, p: &Pending, status: &str) {
+        let sessions = self.sessions.lock().unwrap();
+        let Ok(mut session) = sessions.get(&p.session_id) else {
+            return;
+        };
+        let field = if p.grading { "gradeStatus" } else { "status" };
+        session[field] = json!(status);
+        let root = session["root"].as_str().unwrap_or("").to_owned();
+        let _ = sessions.save(&p.session_id, &root, &session);
+    }
+
+    async fn run_generation(
+        &self,
+        id: &str,
+        p: &Pending,
+        cancel: &CancellationToken,
         tx: &Sender,
     ) -> Result<()> {
         // 密钥由适配器在发送前读取。持有读锁至请求结束，避免旧报价拿到新通道的密钥。
@@ -1443,18 +1587,25 @@ impl App {
         ensure!(!cancel.is_cancelled(), "请求已取消");
         let mut session = self.sessions.lock().unwrap().get(&p.session_id)?;
         let root = str_arg(&session, "root")?.to_owned();
-        providers::validate_project_policy(&p.config, &root, &p.choice)?;
         let unit = p.quote.currency.as_deref().unwrap_or("unknown");
         let status_field = if p.grading { "gradeStatus" } else { "status" };
-        session[status_field] = json!("running");
         if p.grading {
             session["studentAnswer"] = json!(p.student_answer);
             session["answered"] = json!(true);
             session["feedback"] = json!("");
             session["correct"] = Value::Null;
         }
+        // 先落盘 running：请求期间若进程中断，重开时据 running 回收为 failed。
+        // 策略校验失败等“尚未发请求”的路径由 generate 兜底改回 failed。
+        session[status_field] = json!("running");
+        self.sessions
+            .lock()
+            .unwrap()
+            .save(&p.session_id, &root, &session)?;
+        providers::validate_project_policy(&p.config, &root, &p.choice)?;
         {
             let sessions = self.sessions.lock().unwrap();
+            // 预算/账本写入失败时尚未发出请求，会话终态同样由 generate 兜底为 failed。
             sessions.reserve(
                 id,
                 &p.choice.provider,
@@ -1464,12 +1615,19 @@ impl App {
                 p.config.daily_limit,
                 p.config.monthly_limit,
             )?;
-            sessions.record_model(id, &p.choice.model)?;
-            if let Err(error) = sessions.save(&p.session_id, &root, &session) {
+            // 预占成功后任何失败都要按 notSent 释放，不能让未发出的请求长期占着预算。
+            let prepared = sessions.record_model(id, &p.choice.model).and_then(|_| {
                 sessions
-                    .settle(id, Some(0.0), "notSent")
-                    .context("会话保存失败，费用预占释放失败")?;
-                return Err(error.context("会话保存失败，请重新提问"));
+                    .save(&p.session_id, &root, &session)
+                    .map_err(|error| error.context("会话保存失败，请重新提问"))
+            });
+            if let Err(error) = prepared {
+                return Err(match sessions.settle(id, Some(0.0), "notSent") {
+                    Ok(()) => error,
+                    Err(settle_error) => {
+                        error.context(format!("费用预占释放失败：{settle_error}"))
+                    }
+                });
             }
         }
         let (provider_tx, mut provider_rx) = mpsc::unbounded_channel();
@@ -1514,11 +1672,11 @@ impl App {
             tokio::select! {
                 result=&mut task=>{
                     // run发送的最后几个事件可能与Future完成同时就绪，必须先排空。
-                    while let Ok(event)=provider_rx.try_recv(){self.consume(id,event,&p,&mut filter,&mut grade_filter,&mut body,&mut first_text_ms,started,tx);}
+                    while let Ok(event)=provider_rx.try_recv(){self.consume(id,event,p,&mut filter,&mut grade_filter,&mut body,&mut first_text_ms,started,tx);}
                     break result;
                 }
                 event=provider_rx.recv()=>if let Some(event)=event {
-                    self.consume(id,event,&p,&mut filter,&mut grade_filter,&mut body,&mut first_text_ms,started,tx);
+                    self.consume(id,event,p,&mut filter,&mut grade_filter,&mut body,&mut first_text_ms,started,tx);
                     if !partial_save_failed && last_saved.elapsed()>=Duration::from_millis(500){
                         session[body_field]=json!(body);
                         if self.sessions.lock().unwrap().save(&p.session_id,&root,&session).is_err(){
@@ -1569,10 +1727,11 @@ impl App {
         let (usage, status, error, submitted) = match result {
             Ok(usage) => (Some(usage), "completed", None, true),
             Err(e) => {
-                let usage = e
-                    .downcast_ref::<providers::RequestFailure>()
-                    .map(|e| e.usage.clone());
-                let submitted = usage.is_some();
+                // 是否算“已提交”由提供方按失败发生点判定：连接失败/发送前取消不算已提交，
+                // 不再拿“有 Usage 对象”推断，避免未发出的请求按 estimate 占用预算或显示未知消耗。
+                let failure = e.downcast_ref::<providers::RequestFailure>();
+                let usage = failure.map(|failure| failure.usage.clone());
+                let submitted = failure.is_some_and(|failure| failure.possibly_billed);
                 let status = if cancel.is_cancelled() {
                     "cancelled"
                 } else {
@@ -1644,8 +1803,11 @@ impl App {
             (saved, ledger)
         };
         let mut framework_path = None;
+        let mut memory_error = None;
+        let mut framework_error = None;
         if saved && status == "completed" && !p.grading {
             if let Err(error) = self.sessions.lock().unwrap().note_from_session(&session) {
+                memory_error = Some(error.to_string());
                 send(
                     tx,
                     id,
@@ -1656,12 +1818,15 @@ impl App {
             if session["kind"] == "projectSummary" {
                 match crate::project::write_framework(&self.dir, &session) {
                     Ok(path) => framework_path = Some(path),
-                    Err(error) => send(
-                        tx,
-                        id,
-                        "status",
-                        json!({"message":format!("项目分析已保存，但知识框架文件未写入：{error}"),"frameworkExportFailed":true}),
-                    ),
+                    Err(error) => {
+                        framework_error = Some(error.to_string());
+                        send(
+                            tx,
+                            id,
+                            "status",
+                            json!({"message":format!("项目分析已保存，但知识框架文件未写入：{error}"),"frameworkExportFailed":true}),
+                        );
+                    }
                 }
             }
         }
@@ -1684,7 +1849,7 @@ impl App {
             tx,
             id,
             "done",
-            json!({"sessionId":p.session_id,"conversationId":p.conversation_id,"status":status,"saved":saved,"frameworkPath":framework_path,"usage":usage,"quizError":quiz_error,"correct":correct,"firstTextMs":first_text_ms,"durationMs":started.elapsed().as_millis()}),
+            json!({"sessionId":p.session_id,"conversationId":p.conversation_id,"status":status,"saved":saved,"frameworkPath":framework_path,"memoryError":memory_error,"frameworkError":framework_error,"usage":usage,"quizError":quiz_error,"correct":correct,"firstTextMs":first_text_ms,"durationMs":started.elapsed().as_millis()}),
         );
         Ok(())
     }
@@ -1815,7 +1980,9 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (config, revision) = app.config_snapshot()?;
         let mut changed = config.clone();
-        changed.daily_limit = Some(1.0);
+        // 改一个会影响报价内容的参数（输出上限），让旧报价与新配置不再一致。
+        // 不再用金额预算触发配置变更：新版本 quote 会在设置预算且单价未知时直接拒绝报价。
+        changed.max_output_tokens = config.max_output_tokens - 1;
         let request = Request {
             id: "settings-rpc".into(),
             method: "settings.set".into(),
@@ -1908,6 +2075,499 @@ mod tests {
             .unwrap()
             .estimated_max_cost
             .is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn relative_file_paths_for_archiving_reject_escapes() {
+        assert_eq!(safe_relative_path("src/main.py"), Some("src/main.py"));
+        assert!(safe_relative_path("").is_none());
+        assert!(safe_relative_path("/etc/passwd").is_none());
+        assert!(safe_relative_path("C:/project/a.py").is_none());
+        assert!(safe_relative_path("C:\\project\\a.py").is_none());
+        assert!(safe_relative_path("src\\main.py").is_none());
+        assert!(safe_relative_path("../outside.py").is_none());
+        assert!(safe_relative_path("src/../outside.py").is_none());
+        assert!(safe_relative_path("./a.py").is_none());
+        assert!(safe_relative_path("src//a.py").is_none());
+        assert!(safe_relative_path("src/a.py\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn manager_paths_canonicalize_dedupe_and_keep_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Arc::new(App::new(dir.path().to_owned())?);
+        let knowledge = dir.path().join("knowledge");
+        std::fs::create_dir(&knowledge)?;
+        let canonical = std::fs::canonicalize(&knowledge)?
+            .to_string_lossy()
+            .to_string();
+        // 同一目录的不同写法：正斜杠别名 + 重复项。
+        let alias = knowledge.to_string_lossy().replace('\\', "/");
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let request = Request {
+            id: "paths-rpc".into(),
+            method: "manager.paths.set".into(),
+            params: json!({"knowledgeSources":[canonical, alias, canonical]}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let result = rx.try_recv()?;
+        assert_eq!(result["type"], "result");
+        // 返回并落盘的都是规范化去重后的列表，且保持首次出现顺序。
+        let sources = result["data"]["knowledgeSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0], canonical);
+        let stored: Value = serde_json::from_slice(&std::fs::read(
+            dir.path().join("manager-paths.json"),
+        )?)?;
+        assert_eq!(stored["knowledgeSources"], json!([canonical]));
+
+        // 数量上限按 canonicalize 前的原始条数检查：33 条相同路径也应拒绝，而不是去重后放行。
+        let too_many: Vec<String> = (0..33).map(|_| canonical.clone()).collect();
+        let request = Request {
+            id: "paths-too-many".into(),
+            method: "manager.paths.set".into(),
+            params: json!({"knowledgeSources": too_many}),
+        };
+        let error = app
+            .handle(&request, &tx, shutdown, connection)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("资料路径过多"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_normalizes_project_policy_keys_before_validation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("live-project");
+        std::fs::create_dir(&live)?;
+        let gone = dir.path().join("deleted-project");
+        let alias = live.to_string_lossy().replace('\\', "/");
+        let mut value = serde_json::to_value(ProviderConfig::default())?;
+        value["projectPolicies"] = json!({
+            (alias.clone()): "localOnly",
+            (gone.to_string_lossy().to_string()): "officialOnly",
+        });
+        std::fs::write(
+            dir.path().join("settings.json"),
+            serde_json::to_vec_pretty(&value)?,
+        )?;
+        let app = App::new(dir.path().to_owned())?;
+        let (loaded, _) = app.config_snapshot()?;
+        let canonical = std::fs::canonicalize(&live)?.to_string_lossy().to_string();
+        assert_eq!(
+            loaded.project_policies.get(&canonical).map(String::as_str),
+            Some("localOnly")
+        );
+        assert!(!loaded.project_policies.contains_key(&alias));
+        // 已不存在的路径按原样保留，不因过期键拒绝启动。
+        assert_eq!(
+            loaded
+                .project_policies
+                .get(&gone.to_string_lossy().to_string())
+                .map(String::as_str),
+            Some("officialOnly")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approve_keeps_pending_when_busy_and_fails_expired_quotes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Arc::new(App::new(dir.path().to_owned())?);
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (config, revision) = app.config_snapshot()?;
+        app.add_pending(
+            "approve-rpc",
+            quoted_request(config, revision),
+            None,
+            &connection,
+            &tx,
+        )?;
+        assert_eq!(rx.try_recv()?["type"], "approvalRequired");
+        app.sessions.lock().unwrap().save(
+            "test-session",
+            "project",
+            &json!({"root":"project","path":"a.py","status":"awaitingApproval"}),
+        )?;
+        // 已有模型请求在运行时：approve 只返回错误，保留 pending，不把会话误写成 failed。
+        let busy = app.model_gate.clone().try_acquire_owned().unwrap();
+        let request = Request {
+            id: "approve-rpc-2".into(),
+            method: "approve".into(),
+            params: json!({"requestId":"approve-rpc"}),
+        };
+        let error = app
+            .handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("已有一个模型请求在运行"));
+        assert!(app
+            .requests
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key("approve-rpc"));
+        assert_eq!(
+            app.sessions.lock().unwrap().get("test-session")?["status"],
+            "awaitingApproval"
+        );
+        assert!(rx.try_recv().is_err());
+        drop(busy);
+
+        // 过期报价：移除 pending、会话写 failed、发 done failed。
+        app.requests
+            .lock()
+            .unwrap()
+            .pending
+            .get_mut("approve-rpc")
+            .unwrap()
+            .created = Instant::now() - Duration::from_secs(301);
+        let error = app
+            .handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("报价已过期"));
+        assert!(!app
+            .requests
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key("approve-rpc"));
+        assert_eq!(
+            app.sessions.lock().unwrap().get("test-session")?["status"],
+            "failed"
+        );
+        let done = rx.try_recv()?;
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["data"]["status"], "failed");
+        assert_eq!(done["data"]["sessionId"], "test-session");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_request_failures_finalize_session_as_failed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Arc::new(App::new(dir.path().to_owned())?);
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 预算预占失败：尚未发请求，会话不能停在 awaitingApproval/running，账本也不留 running 预占。
+        // 报价先按无预算生成，再在 Pending 上收紧预算，避免报价阶段提前拒绝而测不到 reserve 失败。
+        let (config, revision) = app.config_snapshot()?;
+        let mut pending = quoted_request(config, revision);
+        pending.config.daily_limit = Some(0.0);
+        app.sessions.lock().unwrap().save(
+            &pending.session_id,
+            "project",
+            &json!({"root":"project","path":"a.py","status":"awaitingApproval"}),
+        )?;
+        assert!(app
+            .generate("req-reserve", pending, connection.clone(), &tx)
+            .await
+            .is_err());
+        assert_eq!(
+            app.sessions.lock().unwrap().get("test-session")?["status"],
+            "failed"
+        );
+        let ledger: u64 = app
+            .sessions
+            .lock()
+            .unwrap()
+            .0
+            .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))?;
+        assert_eq!(ledger, 0);
+        assert!(rx.try_recv().is_err());
+
+        // 项目策略拒绝：同样在发出请求前失败，会话写 failed。
+        let root = dir.path().join("policy-project");
+        std::fs::create_dir(&root)?;
+        let root = std::fs::canonicalize(&root)?.to_string_lossy().to_string();
+        let (mut config, revision) = app.config_snapshot()?;
+        config
+            .project_policies
+            .insert(root.clone(), "localOnly".into());
+        let pending = quoted_request(config, revision);
+        app.sessions.lock().unwrap().save(
+            &pending.session_id,
+            &root,
+            &json!({"root":root,"path":"a.py","status":"awaitingApproval"}),
+        )?;
+        assert!(app
+            .generate("req-policy", pending, connection, &tx)
+            .await
+            .is_err());
+        assert_eq!(
+            app.sessions.lock().unwrap().get("test-session")?["status"],
+            "failed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrating_legacy_imports_settings_memory_and_conversations() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        let archived_id;
+        {
+            let legacy = Sessions::open(&old)?;
+            let archived = legacy.open_conversation("project", "a.py", true)?;
+            archived_id = archived["id"].as_str().unwrap().to_owned();
+            legacy.save(
+                "old-turn",
+                "project",
+                &json!({"conversationId":archived_id,"path":"a.py","created":"2026-01-01T00:00:00Z","status":"completed","body":"旧回答"}),
+            )?;
+            legacy.0.execute(
+                "INSERT INTO memory_entries(id,root,path,kind,title,body,source_hash,status,updated)
+                 VALUES ('mem-1','project','a.py','codeNote','旧笔记','旧记忆','hash-1','valid','2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            // 旧 settings.json 的项目策略用正斜杠别名路径。
+            let live = temp.path().join("live-project");
+            std::fs::create_dir(&live)?;
+            let alias = live.to_string_lossy().replace('\\', "/");
+            let mut value = serde_json::to_value(ProviderConfig::default())?;
+            value["projectPolicies"] = json!({(alias): "localOnly"});
+            std::fs::write(old.join("settings.json"), serde_json::to_vec_pretty(&value)?)?;
+        }
+        let app = Arc::new(App::new(new.clone())?);
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let request = Request {
+            id: "migrate-rpc".into(),
+            method: "manager.migrateLegacy".into(),
+            params: json!({"source": old.to_string_lossy()}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let result = rx.try_recv()?;
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["data"]["sourcePreserved"], true);
+
+        // memory.list 能读到旧记忆。
+        let request = Request {
+            id: "memory-rpc".into(),
+            method: "memory.list".into(),
+            params: json!({"root":"project"}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let memory = rx.try_recv()?;
+        assert_eq!(memory["type"], "result");
+        assert_eq!(memory["data"]["items"][0]["text"], "旧记忆");
+        assert_eq!(memory["data"]["items"][0]["id"], "mem-1");
+
+        // 旧 conversation id 与轮次保留。
+        let request = Request {
+            id: "conversation-rpc".into(),
+            method: "conversation.get".into(),
+            params: json!({"id": archived_id}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let conversation = rx.try_recv()?;
+        assert_eq!(conversation["data"]["id"], archived_id);
+        assert_eq!(conversation["data"]["turnCount"], 1);
+        assert_eq!(conversation["data"]["turns"][0]["body"], "旧回答");
+
+        // 导入的旧配置已把策略键统一成规范路径，落盘后可被重新加载。
+        let canonical = std::fs::canonicalize(temp.path().join("live-project"))?
+            .to_string_lossy()
+            .to_string();
+        let saved: ProviderConfig =
+            serde_json::from_slice(&std::fs::read(new.join("settings.json"))?)?;
+        assert_eq!(
+            saved.project_policies.get(&canonical).map(String::as_str),
+            Some("localOnly")
+        );
+        drop(app);
+        let reopened = App::new(new)?;
+        let (loaded, _) = reopened.config_snapshot()?;
+        assert_eq!(
+            loaded.project_policies.get(&canonical).map(String::as_str),
+            Some("localOnly")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archived_deleted_file_opens_empty_and_stays_listed_as_archived() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Arc::new(App::new(dir.path().to_owned())?);
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project)?;
+        let root = std::fs::canonicalize(&project)?.to_string_lossy().to_string();
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let open = Request {
+            id: "open-rpc".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py"}),
+        };
+        app.handle(&open, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let created = rx.try_recv()?;
+        let id = created["data"]["id"].as_str().unwrap().to_owned();
+        // 与 refresh 后对已删除路径调用的归档逻辑一致。
+        app.sessions
+            .lock()
+            .unwrap()
+            .archive_deleted_file(&root, "gone.py")?;
+        let open = Request {
+            id: "open-again-rpc".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py","ensure":false}),
+        };
+        app.handle(&open, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let reopened = rx.try_recv()?;
+        assert_eq!(reopened["type"], "result");
+        assert!(reopened["data"].is_null());
+        let list = Request {
+            id: "list-rpc".into(),
+            method: "conversation.list".into(),
+            params: json!({"root":root,"archived":true}),
+        };
+        app.handle(&list, &tx, shutdown, connection).await?;
+        let listed = rx.try_recv()?;
+        assert!(listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_archives_current_conversation_of_deleted_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project)?;
+        std::fs::write(project.join("gone.py"), "print('hello')\n")?;
+        let app = Arc::new(App::new(data)?);
+        let root = std::fs::canonicalize(&project)?.to_string_lossy().to_string();
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // refresh 只在已索引项目上执行；先建索引，再为文件打开对话。
+        let request = Request {
+            id: "index-rpc".into(),
+            method: "index".into(),
+            params: json!({"root":root}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        assert_eq!(rx.try_recv()?["type"], "result");
+        let request = Request {
+            id: "open-rpc".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py"}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let opened = rx.try_recv()?;
+        let id = opened["data"]["id"].as_str().unwrap().to_owned();
+        // 删除文件后走 refresh：成功刷新后归档旧对话（历史保留），再次打开得到空。
+        std::fs::remove_file(project.join("gone.py"))?;
+        let request = Request {
+            id: "refresh-rpc".into(),
+            method: "refresh".into(),
+            params: json!({"root":root,"paths":["gone.py"]}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        assert_eq!(rx.try_recv()?["type"], "result");
+        let request = Request {
+            id: "open-again".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py","ensure":false}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        assert!(rx.try_recv()?["data"].is_null());
+        let request = Request {
+            id: "list-rpc".into(),
+            method: "conversation.list".into(),
+            params: json!({"root":root,"archived":true}),
+        };
+        app.handle(&request, &tx, shutdown, connection).await?;
+        let listed = rx.try_recv()?;
+        assert!(listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_refresh_still_archives_deleted_file_conversation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project)?;
+        let app = Arc::new(App::new(data)?);
+        let root = std::fs::canonicalize(&project)?.to_string_lossy().to_string();
+        let shutdown = CancellationToken::new();
+        let connection = shutdown.child_token();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let request = Request {
+            id: "open-rpc".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py"}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let id = rx.try_recv()?["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // 未建索引就走 refresh（后端重启/重连后常见）：索引更新延后，但删除归档不能漏。
+        // 同时混入不安全路径，确认被跳过而不是拿来访问对话记录或报错。
+        let request = Request {
+            id: "refresh-rpc".into(),
+            method: "refresh".into(),
+            params: json!({"root":root,"paths":["gone.py","../escape.py"]}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        let result = rx.try_recv()?;
+        assert_eq!(result["data"]["deferred"], true);
+        let request = Request {
+            id: "open-again".into(),
+            method: "conversation.open".into(),
+            params: json!({"root":root,"path":"gone.py","ensure":false}),
+        };
+        app.handle(&request, &tx, shutdown.clone(), connection.clone())
+            .await?;
+        assert!(rx.try_recv()?["data"].is_null());
+        let request = Request {
+            id: "list-rpc".into(),
+            method: "conversation.list".into(),
+            params: json!({"root":root,"archived":true}),
+        };
+        app.handle(&request, &tx, shutdown, connection).await?;
+        let listed = rx.try_recv()?;
+        assert!(listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == id));
         Ok(())
     }
 }

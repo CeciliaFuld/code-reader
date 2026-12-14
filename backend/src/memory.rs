@@ -13,6 +13,8 @@ use std::{
 };
 
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+const MAX_SEARCH_TERMS: usize = 16;
+const MAX_LIKE_RESULTS: usize = 5;
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -20,42 +22,130 @@ fn clipped(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-fn memory_match(question: &str) -> String {
-    fn han(c: char) -> bool {
-        matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x2fa1f)
+// 标题会进入 Markdown 标题行、检索摘录和导出文件：先脱敏，再把换行折叠成空格。
+fn safe_title(title: &str) -> String {
+    let title = redact_secrets(title);
+    let folded: String = title
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    clipped(&folded, 200)
+}
+
+fn han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x2fa1f)
+}
+
+fn push_term(terms: &mut Vec<String>, term: String) {
+    if !terms.contains(&term) && terms.len() < MAX_SEARCH_TERMS {
+        terms.push(term);
     }
-    let mut terms = Vec::new();
+}
+
+struct SearchTerms {
+    fts: String,
+    fts_terms: Vec<String>,
+    like_terms: Vec<String>,
+}
+
+impl SearchTerms {
+    fn is_empty(&self) -> bool {
+        self.fts_terms.is_empty() && self.like_terms.is_empty()
+    }
+
+    fn needles(&self) -> Vec<String> {
+        let mut needles = Vec::new();
+        for term in self.like_terms.iter().chain(self.fts_terms.iter()) {
+            let term = term.to_lowercase();
+            if !term.is_empty() && !needles.contains(&term) {
+                needles.push(term);
+            }
+        }
+        needles
+    }
+}
+
+// FTS trigram 至少需要 3 个字符；中文短词和 2 字符词改用 bigram/短词做有界 LIKE 回退。
+fn memory_terms(question: &str) -> SearchTerms {
+    let mut fts_terms = Vec::new();
+    let mut like_terms = Vec::new();
     for word in question.split(|c: char| !c.is_alphanumeric() && c != '_') {
         let chars: Vec<char> = word.chars().take(32).collect();
-        if chars.len() < 3 {
+        if chars.len() < 2 {
             continue;
         }
-        // FTS 的 trigram 支持中文子串。中文整句通常不会逐字出现在资料中。
-        let mut parts: Vec<String> = chars
-            .windows(3)
-            .filter(|window| window.iter().copied().all(han))
-            .map(|window| window.iter().collect())
-            .collect();
-        if parts.is_empty() {
-            parts.push(chars.iter().collect());
-        }
-        for part in parts {
-            if !terms.contains(&part) {
-                terms.push(part);
+        // 混合词（如 Python列表）拆成 Han 段与非 Han 段分别处理，不再整词当唯一短语。
+        let mut start = 0;
+        while start < chars.len() {
+            let is_han = han(chars[start]);
+            let mut end = start + 1;
+            while end < chars.len() && han(chars[end]) == is_han {
+                end += 1;
             }
-            if terms.len() == 16 {
-                break;
+            let run = &chars[start..end];
+            if is_han {
+                if run.len() == 2 {
+                    push_term(&mut like_terms, run.iter().collect());
+                } else if run.len() >= 3 {
+                    for window in run.windows(3) {
+                        push_term(&mut fts_terms, window.iter().collect());
+                    }
+                    for window in run.windows(2) {
+                        push_term(&mut like_terms, window.iter().collect());
+                    }
+                }
+            } else {
+                let term = run.iter().collect::<String>().to_lowercase();
+                if run.len() >= 3 {
+                    push_term(&mut fts_terms, term);
+                } else {
+                    push_term(&mut like_terms, term);
+                }
             }
-        }
-        if terms.len() == 16 {
-            break;
+            start = end;
         }
     }
-    terms
+    let fts = fts_terms
         .iter()
         .map(|term| format!("\"{term}\""))
         .collect::<Vec<_>>()
-        .join(" OR ")
+        .join(" OR ");
+    SearchTerms {
+        fts,
+        fts_terms,
+        like_terms,
+    }
+}
+
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::from("%");
+    for c in term.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
+// 英文大小写不敏感定位：在小写副本里查找，再按字符数换算回原文字符位置。
+fn matching_excerpt(body: &str, needles: &[String]) -> String {
+    let lower = body.to_lowercase();
+    let position = needles
+        .iter()
+        .find_map(|needle| lower.find(needle.as_str()));
+    match position {
+        Some(byte_position) => {
+            let char_position = lower[..byte_position].chars().count();
+            let skip = char_position.saturating_sub(180);
+            body.chars().skip(skip).take(1300).collect()
+        }
+        None => clipped(body, 1300),
+    }
 }
 
 impl Sessions {
@@ -88,9 +178,12 @@ impl Sessions {
         let limit = limit.clamp(1, 100);
         let mut stmt=self.0.prepare("SELECT id,root,path,kind,title,body,source_hash,status,updated,user_edited,source_refs
             FROM memory_entries WHERE (?1 IS NULL OR root=?1) AND (?2 IS NULL OR path=?2) ORDER BY updated DESC,rowid DESC LIMIT ?3 OFFSET ?4")?;
-        let rows=stmt.query_map(params![root,path,limit+1,offset.min(i64::MAX as usize)],|r|Ok(json!({"id":r.get::<_,String>(0)?,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,
-            "kind":r.get::<_,String>(3)?,"title":r.get::<_,String>(4)?,"text":r.get::<_,String>(5)?,"sourceHash":r.get::<_,String>(6)?,"status":r.get::<_,String>(7)?,
-            "updated":r.get::<_,String>(8)?,"userEdited":r.get::<_,bool>(9)?,"sources":serde_json::from_str::<Value>(&r.get::<_,String>(10)?).unwrap_or(json!([]))})))?;
+        let rows=stmt.query_map(params![root,path,limit+1,offset.min(i64::MAX as usize)],|r|{
+            let title = safe_title(&r.get::<_,String>(4)?);
+            Ok(json!({"id":r.get::<_,String>(0)?,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,
+            "kind":r.get::<_,String>(3)?,"title":title,"text":r.get::<_,String>(5)?,"sourceHash":r.get::<_,String>(6)?,"status":r.get::<_,String>(7)?,
+            "updated":r.get::<_,String>(8)?,"userEdited":r.get::<_,bool>(9)?,"sources":serde_json::from_str::<Value>(&r.get::<_,String>(10)?).unwrap_or(json!([]))}))
+        })?;
         let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         let more = items.len() > limit;
         items.truncate(limit);
@@ -110,10 +203,11 @@ impl Sessions {
     ) -> Result<()> {
         self.0.execute("INSERT INTO memory_entries(id,root,path,kind,title,body,source_hash,status,updated,source_refs)
             VALUES (?1,?2,?3,?4,?5,?6,?7,'valid',?8,?9)
-            ON CONFLICT(id) DO UPDATE SET body=CASE WHEN user_edited=0 THEN excluded.body ELSE body END,
+            ON CONFLICT(id) DO UPDATE SET title=CASE WHEN user_edited=0 THEN excluded.title ELSE title END,
+            body=CASE WHEN user_edited=0 THEN excluded.body ELSE body END,
             source_hash=CASE WHEN user_edited=0 THEN excluded.source_hash ELSE source_hash END,
             status=CASE WHEN user_edited=0 THEN 'valid' ELSE status END,
-            updated=excluded.updated,source_refs=CASE WHEN user_edited=0 THEN excluded.source_refs ELSE source_refs END",params![id,root,path,kind,clipped(title,200),redact_secrets(text),source_hash,Utc::now().to_rfc3339(),refs.to_string()])?;
+            updated=excluded.updated,source_refs=CASE WHEN user_edited=0 THEN excluded.source_refs ELSE source_refs END",params![id,root,path,kind,safe_title(title),redact_secrets(text),source_hash,Utc::now().to_rfc3339(),refs.to_string()])?;
         Ok(())
     }
 
@@ -164,7 +258,7 @@ impl Sessions {
     pub fn update_memory(&self, id: &str, text: &str, title: Option<&str>) -> Result<()> {
         ensure!(text.len() <= 64 * 1024, "笔记最多64KiB");
         ensure!(self.0.execute("UPDATE memory_entries SET body=?2,title=COALESCE(?3,title),user_edited=1,updated=?4 WHERE id=?1",
-            params![id,redact_secrets(text),title.map(|s|clipped(s,200)),Utc::now().to_rfc3339()])?==1,"找不到笔记");
+            params![id,redact_secrets(text),title.map(safe_title),Utc::now().to_rfc3339()])?==1,"找不到笔记");
         Ok(())
     }
 
@@ -246,38 +340,93 @@ impl Sessions {
         for (id, title, body) in records {
             seen.insert(id);
             result.push_str(&format!(
-                "\n[记忆摘录：{title}，须核对当前源码]\n{}\n",
+                "\n[记忆摘录：{}，须核对当前源码]\n{}\n",
+                safe_title(&title),
                 clipped(&body, 1800)
             ));
         }
-        let terms = memory_match(question);
+        let terms = memory_terms(question);
         let mut retrieved = String::new();
         if !terms.is_empty() {
-            let mut stmt=self.0.prepare("SELECT m.id,m.title,m.body,m.kind,m.path,m.source_hash FROM memory_fts JOIN memory_entries m ON m.rowid=memory_fts.rowid
-                WHERE memory_fts MATCH ?1 AND m.status='valid' AND (m.root=?2 OR m.root='')
-                AND (m.kind<>'codeNote' OR m.path=?3) ORDER BY rank LIMIT 5")?;
-            let rows = stmt
-                .query_map(params![terms, root, path], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (id, title, body, kind, source, source_hash) in rows {
-                if !seen.insert(id.clone()) {
-                    continue;
+            type MemoryRow = (String, String, String, String, String, String);
+            let mut candidates: Vec<MemoryRow> = Vec::new();
+            let mut fts_rows = 0usize;
+            if !terms.fts.is_empty() {
+                let mut stmt = self.0.prepare(
+                    "SELECT m.id,m.title,m.body,m.kind,m.path,m.source_hash FROM memory_fts JOIN memory_entries m ON m.rowid=memory_fts.rowid
+                     WHERE memory_fts MATCH ?1 AND m.status='valid' AND (m.root=?2 OR m.root='')
+                     AND (m.kind<>'codeNote' OR m.path=?3) ORDER BY rank LIMIT 5",
+                )?;
+                let rows = stmt
+                    .query_map(params![terms.fts, root, path], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                fts_rows = rows.len();
+                for row in rows {
+                    if seen.insert(row.0.clone()) {
+                        candidates.push(row);
+                    }
                 }
+            }
+            // 2 字 bigram 与短 ASCII 词走 LIKE 回退；FTS 无结果时把长词也交给 LIKE 兜底。
+            let mut like_terms = terms.like_terms.clone();
+            if fts_rows == 0 {
+                for term in &terms.fts_terms {
+                    if !like_terms.contains(term) && like_terms.len() < MAX_SEARCH_TERMS {
+                        like_terms.push(term.clone());
+                    }
+                }
+            }
+            let mut supplemented = 0usize;
+            for term in like_terms.iter().take(MAX_SEARCH_TERMS) {
+                if supplemented >= MAX_LIKE_RESULTS {
+                    break;
+                }
+                let pattern = like_pattern(term);
+                let mut stmt = self.0.prepare(
+                    "SELECT id,title,body,kind,path,source_hash FROM memory_entries
+                     WHERE status='valid' AND (root=?1 OR root='') AND (kind<>'codeNote' OR path=?2)
+                     AND (body LIKE ?3 ESCAPE '\\' OR title LIKE ?3 ESCAPE '\\')
+                     ORDER BY user_edited DESC, updated DESC LIMIT 5",
+                )?;
+                let rows = stmt
+                    .query_map(params![root, path, pattern], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for row in rows {
+                    if supplemented >= MAX_LIKE_RESULTS {
+                        break;
+                    }
+                    if seen.insert(row.0.clone()) {
+                        candidates.push(row);
+                        supplemented += 1;
+                    }
+                }
+            }
+            let needles = terms.needles();
+            for (id, title, body, kind, source, source_hash) in candidates {
                 if kind == "knowledge" {
-                    let path = Path::new(&source);
-                    let valid = path
+                    let source_path = Path::new(&source);
+                    let valid = source_path
                         .canonicalize()
                         .ok()
-                        .filter(|canonical| canonical == path)
+                        .filter(|canonical| canonical == source_path)
                         .and_then(|canonical| read_document(&canonical).ok())
                         .is_some_and(|s| hash(s.as_bytes()) == source_hash);
                     if !valid {
@@ -288,17 +437,12 @@ impl Sessions {
                         continue;
                     }
                 }
-                let matching = terms
-                    .split(" OR ")
-                    .map(|term| term.trim_matches('"'))
-                    .find_map(|term| body.find(term));
-                let excerpt = if let Some(position) = matching {
-                    let offset = body[..position].chars().count().saturating_sub(180);
-                    body.chars().skip(offset).take(1300).collect::<String>()
-                } else {
-                    clipped(&body, 1300)
-                };
-                retrieved.push_str(&format!("\n[资料：{title}；来源 {source}]\n{}\n", excerpt));
+                let excerpt = matching_excerpt(&body, &needles);
+                retrieved.push_str(&format!(
+                    "\n[资料：{}；来源 {source}]\n{}\n",
+                    safe_title(&title),
+                    excerpt
+                ));
             }
         }
         if retrieved.is_empty() {
@@ -426,21 +570,26 @@ impl Sessions {
             String::from("# 项目总述\n\n这是记忆库的导出视图；请以当前源码和来源版本为准。\n\n");
         let mut code =
             String::from("# 代码块纲要记录\n\n这是已生成讲解的摘录，过期记录会单独标注。\n\n");
+        let mut knowledge =
+            String::from("# 资料摘录\n\n这是导入资料的摘录，过期记录会单独标注。\n\n");
         for (kind, title, body, path, status) in rows.into_iter().take(1000) {
-            let output = if kind == "projectSummary" {
-                &mut project
-            } else {
-                &mut code
+            let output = match kind.as_str() {
+                "projectSummary" => &mut project,
+                "knowledge" => &mut knowledge,
+                _ => &mut code,
             };
             output.push_str(&format!(
-                "## {title}\n\n来源：`{path}`；状态：{status}\n\n{body}\n\n"
+                "## {}\n\n来源：`{path}`；状态：{status}\n\n{body}\n\n",
+                safe_title(&title)
             ));
         }
         let project_path = dir.join("项目总述.md");
         let code_path = dir.join("代码块纲要记录.md");
+        let knowledge_path = dir.join("资料摘录.md");
         fs::write(&project_path, project)?;
         fs::write(&code_path, code)?;
-        Ok(json!({"paths":[project_path,code_path],"truncated":truncated}))
+        fs::write(&knowledge_path, knowledge)?;
+        Ok(json!({"paths":[project_path,code_path,knowledge_path],"truncated":truncated}))
     }
 }
 
@@ -650,6 +799,198 @@ mod tests {
         assert_eq!(status("other", "changed.py")?, "valid");
         db.invalidate_file_notes(root, "dirty.py", "buffer")?;
         assert_eq!(status(root, "dirty.py")?, "valid");
+        Ok(())
+    }
+
+    #[test]
+    fn short_chinese_mixed_and_ascii_questions_retrieve_knowledge() -> Result<()> {
+        // 中文短问句拆成 3 字 FTS 窗口与 2 字 LIKE bigram；混合词按脚本分段。
+        let short = memory_terms("索引是什么");
+        assert!(short.fts_terms.iter().any(|term| term == "索引是"));
+        assert!(short.like_terms.iter().any(|term| term == "索引"));
+        let mixed = memory_terms("Python列表怎么写");
+        assert!(mixed.fts_terms.iter().any(|term| term == "python"));
+        assert!(mixed.like_terms.iter().any(|term| term == "列表"));
+        assert!(!mixed
+            .fts_terms
+            .iter()
+            .any(|term| term == "python列表怎么写"));
+        assert_eq!(like_pattern("a_b"), "%a\\_b%");
+
+        let dir = tempfile::tempdir()?;
+        let document = dir.path().join("cs.md");
+        fs::write(
+            &document,
+            "索引用于加速数据库查询。递归函数需要终止条件。闭包会捕获外部变量。Python列表推导式可以附带条件。",
+        )?;
+        let db = Sessions::open(&dir.path().join("state"))?;
+        db.import_knowledge(&[document], "")?;
+        for (question, marker) in [
+            ("索引是什么", "数据库查询"),
+            ("递归怎么写", "终止条件"),
+            ("闭包是什么", "外部变量"),
+            ("Python列表怎么写", "列表推导式"),
+        ] {
+            let memory = db.retrieve_memory("p", "a.py", question, 1000)?;
+            assert!(memory.contains(marker), "{question} → {memory}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn excerpts_locate_matches_case_insensitively_beyond_the_leading_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let document = dir.path().join("guide.md");
+        fs::write(
+            &document,
+            format!("{}The UniqueNeedle lives here. tail", "filler ".repeat(300)),
+        )?;
+        let db = Sessions::open(&dir.path().join("state"))?;
+        db.import_knowledge(&[document], "")?;
+        for question in ["uniqueneedle", "UNIQUENEEDLE"] {
+            let memory = db.retrieve_memory("p", "a.py", question, 4000)?;
+            assert!(memory.contains("UniqueNeedle"), "{question} → {memory}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn titles_are_redacted_and_folded_in_retrieval_and_export() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Sessions::open(&dir.path().join("state"))?;
+        db.put_memory(
+            "note-1",
+            "p",
+            "README.md",
+            "projectSummary",
+            "项目总述 sk-1234567890123456789\n## 注入标题",
+            "索引用于加速数据库查询。",
+            "",
+            &json!([]),
+        )?;
+        assert_eq!(
+            db.list_memory(Some("p"), None, 0, 20)?["items"][0]["title"],
+            "项目总述 [已屏蔽] ## 注入标题"
+        );
+        let retrieved = db.retrieve_memory("p", "a.py", "索引是什么", 1000)?;
+        assert!(
+            !retrieved.contains("sk-1234567890123456789"),
+            "{retrieved}"
+        );
+        assert!(
+            !retrieved
+                .lines()
+                .any(|line| line.starts_with("## 注入标题")),
+            "{retrieved}"
+        );
+        assert!(
+            retrieved.contains("项目总述 [已屏蔽] ## 注入标题"),
+            "{retrieved}"
+        );
+
+        db.update_memory(
+            "note-1",
+            "更新后的正文",
+            Some("用户标题\n## 另一个注入 sk-abcdefghijklmnop"),
+        )?;
+        let retrieved = db.retrieve_memory("p", "a.py", "更新后的正文", 1000)?;
+        assert!(!retrieved.contains("sk-abcdefghijklmnop"), "{retrieved}");
+        assert!(
+            !retrieved
+                .lines()
+                .any(|line| line.starts_with("## 另一个注入")),
+            "{retrieved}"
+        );
+        assert!(
+            retrieved.contains("用户标题 ## 另一个注入 [已屏蔽]"),
+            "{retrieved}"
+        );
+
+        // 旧版本直接写入的未脱敏标题，在列表、检索和导出渲染时也要兜底。
+        db.0.execute(
+            "INSERT INTO memory_entries(id,root,path,kind,title,body,source_hash,status,updated,source_refs)
+             VALUES ('legacy','p','old.py','codeNote','旧标题 sk-zyxwvutsrqponmlk\n## 旧注入','旧正文','h','valid','2026-01-01T00:00:00+00:00','[]')",
+            [],
+        )?;
+        assert_eq!(
+            db.list_memory(Some("p"), Some("old.py"), 0, 5)?["items"][0]["title"],
+            "旧标题 [已屏蔽] ## 旧注入"
+        );
+        let legacy = db.retrieve_memory("p", "old.py", "", 2000)?;
+        assert!(!legacy.contains("sk-zyxwvutsrqponmlk"), "{legacy}");
+        assert!(
+            !legacy.lines().any(|line| line.starts_with("## 旧注入")),
+            "{legacy}"
+        );
+
+        let export_dir = dir.path().join("export");
+        let exported = db.export_memory(&export_dir, None)?;
+        let paths: Vec<PathBuf> = serde_json::from_value(exported["paths"].clone())?;
+        assert_eq!(paths.len(), 3);
+        for path in &paths {
+            let text = fs::read_to_string(path)?;
+            assert!(
+                !text.contains("sk-1234567890123456789"),
+                "{}",
+                path.display()
+            );
+            assert!(
+                !text.contains("sk-abcdefghijklmnop"),
+                "{}",
+                path.display()
+            );
+            assert!(
+                !text.contains("sk-zyxwvutsrqponmlk"),
+                "{}",
+                path.display()
+            );
+            for injected in ["## 注入标题", "## 另一个注入", "## 旧注入"] {
+                // 标题折叠成一行后只能出现在导出模板的 `## ...` 标题行里，不能另起标题。
+                assert!(
+                    !text.lines().any(|line| line.trim() == injected),
+                    "{}: {injected}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_separates_knowledge_project_summary_and_code_notes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let document = dir.path().join("guide.md");
+        fs::write(&document, "索引用于加速数据库查询。")?;
+        let db = Sessions::open(&dir.path().join("state"))?;
+        db.import_knowledge(&[document], "")?;
+        db.note_from_session(&json!({
+            "root":"p","path":"README.md","fileHash":"h","body":"项目总述正文","kind":"projectSummary"
+        }))?;
+        db.note_from_session(&json!({
+            "root":"p","path":"a.py","fileHash":"h","body":"讲解正文","startLine":1,"endLine":2
+        }))?;
+        let export_dir = dir.path().join("export");
+        let exported = db.export_memory(&export_dir, None)?;
+        assert_eq!(exported["truncated"], json!(false));
+        let paths: Vec<PathBuf> = serde_json::from_value(exported["paths"].clone())?;
+        let names: Vec<_> = paths
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["项目总述.md", "代码块纲要记录.md", "资料摘录.md"]);
+        let project = fs::read_to_string(&paths[0])?;
+        let code = fs::read_to_string(&paths[1])?;
+        let knowledge = fs::read_to_string(&paths[2])?;
+        assert!(project.contains("项目总述正文"));
+        assert!(!project.contains("讲解正文"));
+        assert!(!project.contains("索引用于加速数据库查询"));
+        assert!(code.contains("讲解正文"));
+        assert!(!code.contains("项目总述正文"));
+        assert!(!code.contains("索引用于加速数据库查询"));
+        assert!(knowledge.contains("索引用于加速数据库查询"));
+        assert!(knowledge.contains("guide.md"));
+        assert!(!knowledge.contains("讲解正文"));
+        assert!(!knowledge.contains("项目总述正文"));
         Ok(())
     }
 }

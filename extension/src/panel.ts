@@ -90,7 +90,7 @@ export function panelHtml(webview: Webview, root: Uri): string {
               <label>讲解语言<select name="language"><option value="zh">中文</option><option value="en">English</option></select></label>
             </div>
             <label>讲解重点<input name="task" list="tasks" maxlength="250" placeholder="请输入或选择讲解重点" required></label>
-            <datalist id="tasks"><option value="代码逻辑"></option><option value="语法重点"></option><option value="项目上下文"></option><option value="边界条件"></option></datalist>
+            <datalist id="tasks"><option value="代码逻辑"></option><option value="语法重点"></option><option value="项目上下文"></option><option value="调用路径"></option><option value="边界条件"></option></datalist>
             <label class="check"><input type="checkbox" name="syntaxQuiz"> 出语法与应用题</label>
             <label class="check"><input type="checkbox" name="logicQuiz"> 出代码逻辑题</label>
             <p class="muted">各自独立开关；两项都开启时各出一道小题，同组作答；都关闭时不出题。</p>

@@ -5,6 +5,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+function Quote-Arg([string]$Value) {
+    # Windows 命令行按 CommandLineToArgvW 规则解析：引号前的反斜杠要成对翻倍；
+    # 值末尾的反斜杠紧邻闭合引号，也必须翻倍，否则 \" 会被当成转义引号吞掉后续参数。
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
 $manager = (Resolve-Path -LiteralPath $ManagerExe).Path
 $backend = (Resolve-Path -LiteralPath $BackendExe).Path
 $managerVersion = (Get-Item -LiteralPath $manager).VersionInfo.FileVersion
@@ -19,7 +26,7 @@ $id = [Guid]::NewGuid().ToString('N')
 $stderr = Join-Path $logs ($id + '.stderr.txt')
 $stdout = Join-Path $logs ($id + '.stdout.txt')
 $started = [DateTime]::UtcNow
-$arguments = '--startup-check --data-dir "' + $data + '" --backend "' + $backend + '"'
+$arguments = '--startup-check --data-dir ' + (Quote-Arg $data) + ' --backend ' + (Quote-Arg $backend)
 $process = Start-Process -FilePath $manager -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardError $stderr -RedirectStandardOutput $stdout
 if(-not $process.WaitForExit(35000)) {
     # 只结束本次检查窗口，保留可能已被其他客户端共用的后台。

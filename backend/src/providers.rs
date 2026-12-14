@@ -97,6 +97,7 @@ pub struct ApiConnection {
     pub model_prices: HashMap<String, ModelPrice>,
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
+    pub cache_hit_per_million: Option<f64>,
     pub currency: String,
     pub omit_stream_options: bool,
     pub legacy_max_tokens: bool,
@@ -150,6 +151,7 @@ pub struct RouteConfig {
     pub model: String,
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
+    pub cache_hit_per_million: Option<f64>,
     pub currency: String,
     pub model_prices: HashMap<String, ModelPrice>,
     // Some OpenAI-compatible servers reject stream_options and only return text.
@@ -171,6 +173,7 @@ pub enum ThinkingEffort {
 pub struct ModelPrice {
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
+    pub cache_hit_per_million: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +241,8 @@ pub enum ProviderEvent {
 pub struct RequestFailure {
     message: String,
     pub usage: Usage,
+    /// 请求是否可能已送达上游并产生费用；false 时调用方按“未发送”结算，不占用预算。
+    pub possibly_billed: bool,
 }
 
 impl std::fmt::Display for RequestFailure {
@@ -249,11 +254,25 @@ impl std::fmt::Display for RequestFailure {
 impl std::error::Error for RequestFailure {}
 
 fn request_failure(message: impl Into<String>, usage: Usage) -> anyhow::Error {
+    request_failure_with(message, usage, true)
+}
+
+fn request_failure_with(
+    message: impl Into<String>,
+    usage: Usage,
+    possibly_billed: bool,
+) -> anyhow::Error {
     RequestFailure {
         message: message.into(),
         usage,
+        possibly_billed,
     }
     .into()
+}
+
+/// 明确未发起上游请求的失败：调用方据此记为“未发送”，不按未知费用占用预算。
+pub fn request_not_sent(message: impl Into<String>, usage: Usage) -> anyhow::Error {
+    request_failure_with(message, usage, false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,13 +363,29 @@ fn connection<'a>(config: &'a ProviderConfig, id: &str) -> Result<&'a ApiConnect
         .ok_or_else(|| anyhow::anyhow!("找不到所选的 API 连接"))
 }
 
-fn validate_pricing(input: Option<f64>, output: Option<f64>, currency: &str) -> Result<()> {
+fn validate_cache_hit_price(cache_hit: Option<f64>) -> Result<()> {
+    if let Some(price) = cache_hit {
+        ensure!(
+            price.is_finite() && price >= 0.0,
+            "缓存命中单价必须是非负有限数字"
+        );
+    }
+    Ok(())
+}
+
+fn validate_pricing(
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_hit: Option<f64>,
+    currency: &str,
+) -> Result<()> {
     for price in [input, output].into_iter().flatten() {
         ensure!(
             price.is_finite() && price >= 0.0,
             "模型单价必须是非负有限数字"
         );
     }
+    validate_cache_hit_price(cache_hit)?;
     ensure!(
         currency.is_empty()
             || (currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase())),
@@ -412,16 +447,25 @@ fn validate_request(config: &ProviderConfig, choice: &ProviderChoice) -> Result<
             validate_pricing(
                 route.input_per_million,
                 route.output_per_million,
+                route.cache_hit_per_million,
                 &route.currency,
             )?;
+            if let Some(price) = route.model_prices.get(&choice.model) {
+                // 输入/输出单价的非法值仍由报价阶段给出具体模型提示，这里只补查命中价。
+                validate_cache_hit_price(price.cache_hit_per_million)?;
+            }
         }
         "api" => {
             let connection = connection(config, &choice.route)?;
             validate_pricing(
                 connection.input_per_million,
                 connection.output_per_million,
+                connection.cache_hit_per_million,
                 &connection.currency,
             )?;
+            if let Some(price) = connection.model_prices.get(&choice.model) {
+                validate_cache_hit_price(price.cache_hit_per_million)?;
+            }
         }
         _ => {}
     }
@@ -467,6 +511,7 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
         validate_pricing(
             route.input_per_million,
             route.output_per_million,
+            route.cache_hit_per_million,
             &route.currency,
         )?;
         for (model, price) in &route.model_prices {
@@ -474,6 +519,7 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
             validate_pricing(
                 price.input_per_million,
                 price.output_per_million,
+                price.cache_hit_per_million,
                 &route.currency,
             )?;
         }
@@ -497,6 +543,7 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
         validate_pricing(
             connection.input_per_million,
             connection.output_per_million,
+            connection.cache_hit_per_million,
             &connection.currency,
         )?;
         // 连接内每个模型的价格与通道价格同一套规则，避免存进无法估算或无法显示的条目。
@@ -505,6 +552,7 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
             validate_pricing(
                 price.input_per_million,
                 price.output_per_million,
+                price.cache_hit_per_million,
                 &connection.currency,
             )?;
         }
@@ -518,17 +566,63 @@ pub fn validate_config(config: &ProviderConfig) -> Result<()> {
     Ok(())
 }
 
+/// 策略只限制发送通道；未知策略值按普通处理，保持与旧配置兼容。
+fn enforce_project_policy(policy: &str, choice: &ProviderChoice) -> Result<()> {
+    match policy {
+        "localOnly" => bail!("该项目仅允许本地模型，M1 未接入本地模型"),
+        "officialOnly" if choice.provider != "deepseek" || choice.route != "official" => {
+            bail!("该项目仅允许 DeepSeek 官方通道")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn policy_restrictiveness(policy: &str) -> u8 {
+    match policy {
+        "localOnly" => 2,
+        "officialOnly" => 1,
+        _ => 0,
+    }
+}
+
+fn same_project_root(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // Windows 路径不区分大小写；规范化后仍可能因盘符/大小写写法不同而文本不等。
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 pub fn validate_project_policy(
     config: &ProviderConfig,
     root: &str,
     choice: &ProviderChoice,
 ) -> Result<()> {
-    match config.project_policies.get(root).map(String::as_str) {
-        Some("localOnly") => bail!("该项目仅允许本地模型，M1 未接入本地模型"),
-        Some("officialOnly") if choice.provider != "deepseek" || choice.route != "official" => {
-            bail!("该项目仅允许 DeepSeek 官方通道")
-        }
-        _ => Ok(()),
+    // 精确键优先：管理器保存策略时写当前根路径，遗留别名不应覆盖用户后来的选择。
+    if let Some(policy) = config.project_policies.get(root) {
+        return enforce_project_policy(policy, choice);
+    }
+    // 迁移或外部工具可能留下未规范化、大小写不同的旧键；把两侧都规范化后比较，
+    // 原始路径与规范路径就能互相命中。无法访问或无效的路径直接跳过，不中断请求。
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return Ok(());
+    };
+    let matched = config
+        .project_policies
+        .iter()
+        .filter_map(|(key, policy)| {
+            let canonical_key = std::fs::canonicalize(key).ok()?;
+            same_project_root(&canonical_key, &canonical_root).then_some(policy.as_str())
+        })
+        .max_by_key(|policy| policy_restrictiveness(policy));
+    match matched {
+        Some(policy) => enforce_project_policy(policy, choice),
+        None => Ok(()),
     }
 }
 
@@ -595,8 +689,13 @@ pub fn quote(config: &ProviderConfig, choice: &ProviderChoice, prompt: &str) -> 
         _ => unreachable!("choice validated"),
     };
     let must_confirm = estimated_max_cost.is_none() && matches!(choice.provider.as_str(), "deepseek" | "api");
-    ensure!(!must_confirm || (config.daily_limit.is_none() && config.monthly_limit.is_none()),
-        "当前通道按倍率收费且费用未知，无法核算已设置的金额预算；请补齐模型单价，或在管理器取消金额预算后再发送");
+    // 任何无法给出估算上限的通道（未知费用中转/API 与按 credits 计费的 Qoder/WorkBuddy）
+    // 都不能参与金额预算核算；在报价阶段直接拒绝，不进入确认或发送。
+    ensure!(
+        estimated_max_cost.is_some()
+            || (config.daily_limit.is_none() && config.monthly_limit.is_none()),
+        "当前通道按实际 credits 或未知单价计费，无法用已设置的金额预算核算；请在管理器取消日/月金额预算，或改用可估算单价的通道后再发送"
+    );
     let note = if must_confirm {
         format!("{note} 已启用按倍率/未知费用模式：无法预估金额，必须逐次确认；实际账单以服务商为准，本地未核算费用保留为未知。")
     } else { note };
@@ -676,6 +775,27 @@ fn api_prices(
     priced_pair(&connection.currency, found)
 }
 
+/// 命中价与输入/输出单价同一优先级：模型价格条目命中时完全以它为准，不再回退到通道默认。
+fn deepseek_hit_price(route: &RouteConfig, model: &str) -> Option<f64> {
+    if let Some(price) = route.model_prices.get(model) {
+        price.cache_hit_per_million
+    } else if model == route.model {
+        route.cache_hit_per_million
+    } else {
+        None
+    }
+}
+
+fn api_hit_price(connection: &ApiConnection, model: &str) -> Option<f64> {
+    if let Some(price) = connection.model_prices.get(model) {
+        price.cache_hit_per_million
+    } else if model == connection.model {
+        connection.cache_hit_per_million
+    } else {
+        None
+    }
+}
+
 fn priced_cost(
     prices: std::result::Result<(f64, f64), PriceGap>,
     input: u64,
@@ -703,6 +823,34 @@ fn quote_cost(
         Err(gap) if allow_unknown && gap != PriceGap::Invalid => Ok(None),
         Err(gap) => Err(gap),
     }
+}
+
+/// 用实际返回的 tokens 结算估算费用。配置了命中价且上游返回命中量时按命中/未命中拆分；
+/// 未配置命中价或上游没有命中明细时，仍按全部输入走未命中价保守估算，不把缺失当免费。
+fn settle_cost(
+    prices: std::result::Result<(f64, f64), PriceGap>,
+    hit_price: Option<f64>,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_hit: Option<u64>,
+    cache_miss: Option<u64>,
+) -> Option<f64> {
+    let (input_price, output_price) = prices.ok()?;
+    let (input, output) = (input?, output?);
+    let hit_price = hit_price.filter(|price| price.is_finite() && *price >= 0.0);
+    let cost = match (hit_price, cache_hit) {
+        (Some(hit_price), Some(cache_hit)) => {
+            let miss = cache_miss.unwrap_or_else(|| input.saturating_sub(cache_hit));
+            (miss as f64 / 1_000_000.0) * input_price
+                + (cache_hit as f64 / 1_000_000.0) * hit_price
+                + (output as f64 / 1_000_000.0) * output_price
+        }
+        _ => {
+            (input as f64 / 1_000_000.0) * input_price
+                + (output as f64 / 1_000_000.0) * output_price
+        }
+    };
+    cost.is_finite().then_some(cost)
 }
 
 fn deepseek_gap_message(choice: &ProviderChoice, gap: PriceGap) -> String {
@@ -758,19 +906,6 @@ fn api_gap_message(
             "API 连接「{name}」的单价不是有效的非负数字，请求未发送：请重新填写单价并保存。"
         ),
     }
-}
-
-fn estimate_cost(route: &RouteConfig, model: &str, input: u64, output: u64) -> Option<f64> {
-    priced_cost(deepseek_prices(route, model), input, output).ok()
-}
-
-fn estimate_api_cost(
-    connection: &ApiConnection,
-    model: &str,
-    input: u64,
-    output: u64,
-) -> Option<f64> {
-    priced_cost(api_prices(connection, model), input, output).ok()
 }
 
 pub async fn run(
@@ -1095,6 +1230,7 @@ mod tests {
             ModelPrice {
                 input_per_million: Some(1.32),
                 output_per_million: Some(3.96),
+                ..Default::default()
             },
         );
         config.routes.official.model_prices.insert(
@@ -1102,6 +1238,7 @@ mod tests {
             ModelPrice {
                 input_per_million: Some(0.30),
                 output_per_million: Some(1.20),
+                ..Default::default()
             },
         );
         let mut choice = ProviderChoice {
@@ -1276,6 +1413,7 @@ mod tests {
             ModelPrice {
                 input_per_million: Some(1.0),
                 output_per_million: None,
+                ..Default::default()
             },
         );
         let message = quote(&config, &choice, "示例").unwrap_err().to_string();
@@ -1290,12 +1428,24 @@ mod tests {
             ModelPrice {
                 input_per_million: Some(1.0),
                 output_per_million: Some(2.0),
+                ..Default::default()
             },
         );
         assert!(quote(&config, &choice, "示例")
             .unwrap()
             .estimated_max_cost
             .is_some());
+        // 模型价里的非法输入/输出单价仍由报价缺口点名具体模型，不被笼统的配置错误盖住。
+        config.routes.official.model_prices.insert(
+            "deepseek-v4-pro".into(),
+            ModelPrice {
+                input_per_million: Some(-1.0),
+                output_per_million: Some(2.0),
+                ..Default::default()
+            },
+        );
+        let message = quote(&config, &choice, "示例").unwrap_err().to_string();
+        assert!(message.contains("单价不是有效的非负数字"), "{message}");
     }
 
     #[test]
@@ -1330,6 +1480,7 @@ mod tests {
             ModelPrice {
                 input_per_million: Some(3.0),
                 output_per_million: Some(4.0),
+                ..Default::default()
             },
         );
         let priced = quote(&config, &secondary, "示例").unwrap();
@@ -1392,10 +1543,310 @@ mod tests {
         assert!(result.must_confirm);
         assert!(result.note.contains("未知"));
         config.daily_limit = Some(1.0);
-        assert!(quote(&config, &choice, "demo").unwrap_err().to_string().contains("金额预算"));
+        let message = quote(&config, &choice, "demo").unwrap_err().to_string();
+        assert!(message.contains("金额预算"), "{message}");
+        assert!(message.contains("实际 credits 或未知单价"), "{message}");
         config.daily_limit = None;
+        config.monthly_limit = Some(1.0);
+        assert!(quote(&config, &choice, "demo").is_err());
+        config.monthly_limit = None;
         let unlisted = ProviderChoice { model: "not-configured".into(), ..choice };
         assert!(quote(&config, &unlisted, "demo").is_err());
+    }
+
+    #[test]
+    fn credit_billed_channels_reject_money_budgets_without_becoming_must_confirm() {
+        let mut config = ProviderConfig::default();
+        config.workbuddy.enabled = true;
+        let choices = [
+            ProviderChoice {
+                provider: "qoder".into(),
+                route: "official".into(),
+                model: "Efficient".into(),
+            },
+            ProviderChoice {
+                provider: "workbuddy".into(),
+                route: "cn".into(),
+                model: "deepseek-v4.1-flash".into(),
+            },
+        ];
+        for choice in &choices {
+            let quoted = quote(&config, choice, "demo").unwrap();
+            assert!(quoted.estimated_max_cost.is_none());
+            assert!(
+                !quoted.must_confirm,
+                "{} 不是按倍率未知费用模式",
+                choice.provider
+            );
+            for (daily, monthly) in [
+                (Some(1.0), None),
+                (None, Some(1.0)),
+                (Some(1.0), Some(1.0)),
+            ] {
+                config.daily_limit = daily;
+                config.monthly_limit = monthly;
+                let message = quote(&config, choice, "demo").unwrap_err().to_string();
+                assert!(message.contains("金额预算"), "{message}");
+                assert!(message.contains("实际 credits"), "{message}");
+            }
+            config.daily_limit = None;
+            config.monthly_limit = None;
+        }
+    }
+
+    #[test]
+    fn failure_helpers_keep_usage_and_billing_certainty_for_callers() {
+        let usage = Usage {
+            input_tokens: Some(3),
+            ..Usage::default()
+        };
+        // app.rs 通过 downcast 读取 usage 与 possibly_billed；Display 仍只给出原始提示。
+        let failure = request_failure("发送后失败", usage.clone())
+            .downcast::<RequestFailure>()
+            .unwrap();
+        assert!(failure.possibly_billed);
+        assert_eq!(failure.usage.input_tokens, Some(3));
+        assert_eq!(failure.to_string(), "发送后失败");
+        let failure = request_not_sent("发送前失败", usage)
+            .downcast::<RequestFailure>()
+            .unwrap();
+        assert!(!failure.possibly_billed);
+        assert_eq!(failure.usage.input_tokens, Some(3));
+        assert_eq!(failure.to_string(), "发送前失败");
+    }
+
+    #[test]
+    fn cache_hit_price_is_optional_but_validated_for_routes_and_connections() {
+        // 旧配置没有 cacheHitPerMillion：按未配置读取，继续通过校验。
+        let legacy: ProviderConfig = serde_json::from_str(
+            r#"{"routes":{"official":{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","inputPerMillion":0.3,"outputPerMillion":1.2,"currency":"USD"}},
+                "connections":[{"id":"gateway","name":"Gateway","protocol":"chatCompletions","baseUrl":"https://gateway.example/v1","model":"primary","inputPerMillion":1.0,"outputPerMillion":2.0,"currency":"USD","modelPrices":{"secondary":{"inputPerMillion":1.5,"outputPerMillion":2.5}}}]}"#,
+        )
+        .unwrap();
+        assert!(legacy.routes.official.cache_hit_per_million.is_none());
+        assert!(legacy.connections[0].cache_hit_per_million.is_none());
+        assert!(legacy.connections[0].model_prices["secondary"]
+            .cache_hit_per_million
+            .is_none());
+        assert!(validate_config(&legacy).is_ok());
+
+        // cacheHitPerMillion 能在保存/读取间往返，并分别作用于模型价与通道默认。
+        let modern: ProviderConfig = serde_json::from_str(
+            r#"{"routes":{"official":{"baseUrl":"https://api.deepseek.com","model":"deepseek-flash","inputPerMillion":0.3,"outputPerMillion":1.2,"cacheHitPerMillion":0.06,"currency":"USD",
+                    "modelPrices":{"deepseek-flash":{"inputPerMillion":0.3,"outputPerMillion":1.2,"cacheHitPerMillion":0.05}}}},
+                "connections":[{"id":"gateway","name":"Gateway","protocol":"anthropic","baseUrl":"https://gateway.example/v1","model":"primary","inputPerMillion":1.0,"outputPerMillion":2.0,"cacheHitPerMillion":0.25,"currency":"USD",
+                    "modelPrices":{"secondary":{"inputPerMillion":1.5,"outputPerMillion":2.5,"cacheHitPerMillion":0.5}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(modern.routes.official.cache_hit_per_million, Some(0.06));
+        assert_eq!(
+            modern.routes.official.model_prices["deepseek-flash"].cache_hit_per_million,
+            Some(0.05)
+        );
+        assert_eq!(modern.connections[0].cache_hit_per_million, Some(0.25));
+        assert_eq!(
+            modern.connections[0].model_prices["secondary"].cache_hit_per_million,
+            Some(0.5)
+        );
+        assert!(validate_config(&modern).is_ok());
+        let restored: ProviderConfig =
+            serde_json::from_slice(&serde_json::to_vec(&modern).unwrap()).unwrap();
+        assert_eq!(restored.routes.official.cache_hit_per_million, Some(0.06));
+        assert_eq!(
+            restored.connections[0].model_prices["secondary"].cache_hit_per_million,
+            Some(0.5)
+        );
+
+        // 命中价同样必须是非负有限数字：保存配置与本次请求校验都会拒绝。
+        let official = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-flash".into(),
+        };
+        let gateway = ProviderChoice {
+            provider: "api".into(),
+            route: "gateway".into(),
+            model: "secondary".into(),
+        };
+        for invalid in [f64::NAN, f64::INFINITY, -0.01] {
+            let mut bad = modern.clone();
+            bad.routes.official.cache_hit_per_million = Some(invalid);
+            let message = validate_config(&bad).unwrap_err().to_string();
+            assert!(message.contains("缓存命中单价"), "{message}");
+            assert!(quote(&bad, &official, "demo").is_err());
+
+            let mut bad = modern.clone();
+            bad.routes.official.model_prices.get_mut("deepseek-flash").unwrap().cache_hit_per_million = Some(invalid);
+            assert!(validate_config(&bad).is_err());
+            assert!(quote(&bad, &official, "demo").is_err());
+
+            let mut bad = modern.clone();
+            bad.connections[0].cache_hit_per_million = Some(invalid);
+            assert!(validate_config(&bad).is_err());
+            assert!(quote(&bad, &gateway, "demo").is_err());
+
+            let mut bad = modern.clone();
+            bad.connections[0].model_prices.get_mut("secondary").unwrap().cache_hit_per_million = Some(invalid);
+            assert!(validate_config(&bad).is_err());
+            assert!(quote(&bad, &gateway, "demo").is_err());
+        }
+    }
+
+    #[test]
+    fn settlement_splits_cache_hits_only_when_hit_price_and_usage_are_known() {
+        let prices = Ok((2.0, 8.0));
+        // 未配置命中价：全部输入按未命中价保守估算，即使上游报告了命中量。
+        let conservative = settle_cost(prices, None, Some(1000), Some(100), Some(400), Some(600))
+            .unwrap();
+        let full_input = 1000.0 / 1e6 * 2.0 + 100.0 / 1e6 * 8.0;
+        assert!((conservative - full_input).abs() < 1e-12);
+
+        // 配置命中价且有命中量：命中/未命中分开计费。
+        let expected = 600.0 / 1e6 * 2.0 + 400.0 / 1e6 * 0.5 + 100.0 / 1e6 * 8.0;
+        let split = settle_cost(prices, Some(0.5), Some(1000), Some(100), Some(400), Some(600))
+            .unwrap();
+        assert!((split - expected).abs() < 1e-12);
+        // 上游未给未命中量时用 input - hit 推算。
+        let derived = settle_cost(prices, Some(0.5), Some(1000), Some(100), Some(400), None).unwrap();
+        assert!((derived - expected).abs() < 1e-12);
+        // 配置了命中价但上游没有命中明细：退回保守口径，不把未知命中当成免费。
+        let no_hit = settle_cost(prices, Some(0.5), Some(1000), Some(100), None, None).unwrap();
+        assert!((no_hit - full_input).abs() < 1e-12);
+        // 输入或输出用量缺失、价格不全时保留未知。
+        assert!(settle_cost(prices, Some(0.5), None, Some(100), Some(400), Some(600)).is_none());
+        assert!(settle_cost(prices, Some(0.5), Some(1000), None, Some(400), Some(600)).is_none());
+        assert!(settle_cost(
+            Err(PriceGap::Currency),
+            Some(0.5),
+            Some(1000),
+            Some(100),
+            Some(400),
+            Some(600)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn cache_hit_price_resolution_prefers_model_price_over_channel_default() {
+        let mut route = RouteConfig::default();
+        route.model = "deepseek-flash".into();
+        route.cache_hit_per_million = Some(0.06);
+        route.model_prices.insert(
+            "deepseek-v4-pro".into(),
+            ModelPrice {
+                input_per_million: Some(1.32),
+                output_per_million: Some(3.96),
+                cache_hit_per_million: Some(0.2),
+            },
+        );
+        route.model_prices.insert(
+            "deepseek-no-hit".into(),
+            ModelPrice {
+                input_per_million: Some(1.0),
+                output_per_million: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(deepseek_hit_price(&route, "deepseek-v4-pro"), Some(0.2));
+        assert_eq!(deepseek_hit_price(&route, "deepseek-flash"), Some(0.06));
+        // 模型价命中但没有命中价时，不回退到通道默认，避免把别的模型价格套过来。
+        assert_eq!(deepseek_hit_price(&route, "deepseek-no-hit"), None);
+        assert_eq!(deepseek_hit_price(&route, "unlisted"), None);
+
+        let mut connection = ApiConnection {
+            id: "gateway".into(),
+            name: "Gateway".into(),
+            base_url: "https://gateway.example/v1".into(),
+            model: "primary".into(),
+            cache_hit_per_million: Some(0.1),
+            ..ApiConnection::default()
+        };
+        connection.model_prices.insert(
+            "secondary".into(),
+            ModelPrice {
+                input_per_million: Some(1.5),
+                output_per_million: Some(2.5),
+                cache_hit_per_million: Some(0.3),
+            },
+        );
+        assert_eq!(api_hit_price(&connection, "primary"), Some(0.1));
+        assert_eq!(api_hit_price(&connection, "secondary"), Some(0.3));
+        assert_eq!(api_hit_price(&connection, "unlisted"), None);
+    }
+
+    #[test]
+    fn project_policy_matches_raw_and_canonical_root_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let official = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-v4-pro".into(),
+        };
+        let relay = ProviderChoice {
+            route: "relay".into(),
+            ..official.clone()
+        };
+        let qoder = ProviderChoice {
+            provider: "qoder".into(),
+            route: "official".into(),
+            model: "Efficient".into(),
+        };
+        // 原始路径键 + 规范路径调用、规范路径键 + 原始路径调用，都命中 localOnly。
+        for (key, called_with) in [(&raw, &canonical), (&canonical, &raw)] {
+            let mut config = ProviderConfig::default();
+            config
+                .project_policies
+                .insert(key.clone(), "localOnly".into());
+            let message = validate_project_policy(&config, called_with, &official)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("仅允许本地模型"), "{message}");
+        }
+        // officialOnly 的两个方向同样命中：官方通道放行，中转与 Qoder 被拒绝。
+        for (key, called_with) in [(&raw, &canonical), (&canonical, &raw)] {
+            let mut config = ProviderConfig::default();
+            config
+                .project_policies
+                .insert(key.clone(), "officialOnly".into());
+            assert!(validate_project_policy(&config, called_with, &official).is_ok());
+            assert!(validate_project_policy(&config, called_with, &relay).is_err());
+            assert!(validate_project_policy(&config, called_with, &qoder).is_err());
+        }
+        // 无效或已不存在的路径不 panic，也不误伤其他项目。
+        let mut config = ProviderConfig::default();
+        config
+            .project_policies
+            .insert(r"C:\definitely\missing\legacy-project".into(), "localOnly".into());
+        assert!(validate_project_policy(&config, &raw, &official).is_ok());
+        assert!(
+            validate_project_policy(&config, r"C:\definitely\missing\other", &official).is_ok()
+        );
+        assert!(validate_project_policy(&config, "", &official).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_policy_ignores_windows_path_case_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut config = ProviderConfig::default();
+        config
+            .project_policies
+            .insert(canonical.to_uppercase(), "localOnly".into());
+        let choice = ProviderChoice {
+            provider: "deepseek".into(),
+            route: "official".into(),
+            model: "deepseek-v4-pro".into(),
+        };
+        assert!(validate_project_policy(&config, &canonical, &choice).is_err());
     }
 
 }

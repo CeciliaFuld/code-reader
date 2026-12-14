@@ -39,6 +39,8 @@ impl VerifiedSelection {
         ensure!(
             selection.start_line > 0
                 && selection.end_line >= selection.start_line
+                // 与 VS Code 的快照行号一致：末尾换行后的空行仍是可定位的一行；
+                // 索引分块使用 logical_lines() 去掉该空行，二者用途不同。
                 && selection.end_line <= selection.snapshot.split('\n').count(),
             "选区行号超出快照范围"
         );
@@ -176,6 +178,7 @@ pub fn build_context(
     let scope_name = scope.map(|symbol| index::redact_secrets(&symbol.name));
     let mut prompt = Prompt::new(max_chars);
     let snapshot = index::redact_secrets(&selection.snapshot);
+    // 选区与「选区附近」按编辑器行号展示，末尾空行要保留，否则光标在文件末尾空行时会被判为越界。
     let lines: Vec<_> = snapshot
         .split('\n')
         .map(|line| line.trim_end_matches('\r'))
@@ -494,8 +497,8 @@ fn indexed_snippet(
         let body: String = row.get(2)?;
         let from = start.max(chunk_start);
         let to = end.min(chunk_end);
-        let lines: Vec<_> = body
-            .split('\n')
+        let lines: Vec<_> = index::logical_lines(&body)
+            .into_iter()
             .skip(from - chunk_start)
             .take(to - from + 1)
             .collect();
@@ -530,7 +533,7 @@ fn append_tests(
         let test_path: String = row.get(0)?;
         let start: usize = row.get(1)?;
         let body: String = row.get(2)?;
-        let lines: Vec<_> = body.split('\n').collect();
+        let lines = index::logical_lines(&body);
         let matched = lines
             .iter()
             .position(|line| {
@@ -671,6 +674,50 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SHA-256"));
+    }
+
+    #[test]
+    fn explicit_selection_reads_sources_in_data_and_models_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("project");
+        let data = workspace.path().join("storage");
+        fs::create_dir(&root).unwrap();
+        let python = "def load(value):\n    return value\n";
+        let typescript = "export function load(value: number) {\n  return value;\n}\n";
+        for (path, snapshot) in [
+            ("src/data/loader.py", python),
+            ("app/models/user.py", python),
+            ("secrets.py", python),
+            ("credentials.ts", typescript),
+        ] {
+            let selected = selection(&root, path, snapshot, 1, 2);
+            assert_eq!(current_function(&selected).unwrap().0, 1, "{path}");
+            let context = build_context(&data, &selected, 8_000).unwrap();
+            assert_eq!(context.scope.as_deref(), Some("load"), "{path}");
+            assert!(context.prompt.contains("编辑器选区"), "{path}");
+            assert!(context.prompt.contains("return value"), "{path}");
+        }
+        // 光标停在以换行结尾文件的末尾空行时，编辑器行号仍是合法行（VS Code 口径）；选中末尾空行不应被拒。
+        let trailing = selection(&root, "src/data/loader.py", python, 3, 3);
+        assert!(build_context(&data, &trailing, 8_000).is_ok());
+        // 超出编辑器行数的选区仍会被拒绝；选区在函数之外时 current_function 报错。
+        let out_of_range = selection(&root, "src/data/loader.py", python, 1, 4);
+        assert!(build_context(&data, &out_of_range, 8_000).is_err());
+        let over = selection(&root, "src/data/loader.py", python, 2, 3);
+        assert!(current_function(&over).is_err());
+        // 敏感文件与敏感目录仍不能通过显式选择读取。
+        for path in [
+            ".env",
+            ".env.local",
+            "secrets/key.pem",
+            "credentials",
+            "credentials.json",
+            "service_account.json",
+            "id_rsa",
+        ] {
+            let selected = selection(&root, path, "SECRET=1\n", 1, 1);
+            assert!(current_function(&selected).is_err(), "{path}");
+        }
     }
 
     #[cfg(unix)]

@@ -138,6 +138,20 @@ mod tests {
         let context = summary_context(&data, root.to_str().unwrap())?;
         assert!(context.prompt.contains("entry(1-2)"));
         assert!(context.prompt.contains("不等于已读完整实现"));
+        // 文件以换行结尾时，代表片段的标题与来源行号不超过实际逻辑行数。
+        let line_count = std::fs::read_to_string(root.join("main.py"))?.lines().count();
+        assert!(context.prompt.contains("### 代表文件 main.py:1-2"));
+        let representative: Vec<_> = context
+            .sources
+            .iter()
+            .filter(|source| source.role == "项目总述代表片段")
+            .collect();
+        assert_eq!(representative.len(), 1);
+        assert_eq!(
+            (representative[0].start_line, representative[0].end_line),
+            (1, line_count)
+        );
+        assert_eq!(line_count, 2);
         let file = write_framework(
             &data,
             &serde_json::json!({"root":root,"body":"项目用途与阅读顺序","fileHash":"version-one"}),

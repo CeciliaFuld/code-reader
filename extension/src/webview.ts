@@ -16,7 +16,7 @@ const rendered = new Map<string, string>();
 const nodes = new Map<string, { node: HTMLElement; values: Map<string, string> }>();
 const scrolls = new Map<string, number>();
 const answerDrafts = new Map<string, string>();
-const tasks: Record<string, string> = { logic: '代码逻辑', syntax: '语法重点', project: '项目上下文', boundaries: '边界条件' };
+const tasks: Record<string, string> = { logic: '代码逻辑', syntax: '语法重点', project: '项目上下文', calls: '调用路径', boundaries: '边界条件' };
 let state: PanelState | undefined;
 let draftEdit = 0;
 let streamId: string | undefined;
@@ -300,7 +300,7 @@ function usageLabel(usage: RequestUsage | null | undefined, provider: Choice['pr
     ? [usage.cost.toLocaleString('zh-CN', { maximumSignificantDigits: 8 }), usage.currency].join(' ')
     : '未提供';
   const tokens = (value: number | null | undefined) => value == null ? '未提供' : count(value) + ' tokens';
-  const actual = provider === 'qoder' || provider === 'workbuddy' ? '实际 credits ' + count(usage?.credits) : '实际费用 ' + cost;
+  const actual = provider === 'qoder' || provider === 'workbuddy' ? '实际 credits ' + count(usage?.credits) : '估算费用 ' + cost;
   return [
     actual,
     '输入 ' + tokens(usage?.inputTokens),

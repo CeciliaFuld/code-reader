@@ -1,5 +1,6 @@
 use super::{
-    chat_messages, qoder, request_failure, ProviderChoice, ProviderConfig, ProviderEvent, Usage,
+    chat_messages, qoder, request_failure, request_not_sent, ProviderChoice, ProviderConfig,
+    ProviderEvent, Usage,
 };
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -64,12 +65,30 @@ mod model_filter_tests {
     }
 }
 
+/// 外层超时需盖过 worker 自身网络超时（生成 570s、目录 16s、单次账户查询 30s）。
+fn operation_timeout(operation: &str) -> Duration {
+    match operation {
+        "generate" => Duration::from_secs(600),
+        "checkin" | "startup" => Duration::from_secs(180),
+        "inspect" => Duration::from_secs(110),
+        "models" => Duration::from_secs(60),
+        _ => Duration::from_secs(60),
+    }
+}
+
+/// worker 只有在明确报告“尚未发起上游请求”时才按未发送归类；缺标记时保守按可能已扣费。
+fn worker_error_possibly_billed(packet: &Value) -> bool {
+    packet["code"].as_str() != Some("not_sent")
+}
+
 async fn execute(
     request: Value,
     directory: &Path,
     cancel: CancellationToken,
     tx: Option<&UnboundedSender<ProviderEvent>>,
 ) -> Result<Value> {
+    // 工作进程尚未启动就被取消：还没发起任何上游请求，按普通错误交给调用方记为“未发送”。
+    ensure!(!cancel.is_cancelled(), "请求已取消");
     let dir = qoder::WorkDir::new(directory)?;
     std::fs::write(dir.0.join("worker.mjs"), WORKER)?;
     std::fs::write(dir.0.join("workbuddy-core.mjs"), CORE)?;
@@ -102,6 +121,9 @@ async fn execute(
         currency: Some("credits".into()),
         ..Usage::default()
     };
+    // worker 的失败分两类：未发起上游请求（not_sent）与此后中断（可能已扣费）。
+    // 超时、取消、读不到错误帧或进程异常退出没有明确标记，保守归入可能已扣费。
+    let mut possibly_billed = true;
     let operation = async {
         let mut result = None;
         let mut text_bytes = 0;
@@ -130,9 +152,12 @@ async fn execute(
                     usage = serde_json::from_value(packet["data"].clone())?;
                 }
                 Some("result") => result = Some(packet["data"].clone()),
-                Some("error") => anyhow::bail!(
-                    "WorkBuddy 查询或生成未完成，请核对当前登录、地区与网络；未自动重试或换号"
-                ),
+                Some("error") => {
+                    possibly_billed = worker_error_possibly_billed(&packet);
+                    anyhow::bail!(
+                        "WorkBuddy 查询或生成未完成，请核对当前登录、地区与网络；未自动重试或换号"
+                    )
+                }
                 _ => {}
             }
         }
@@ -145,19 +170,21 @@ async fn execute(
         value["usage"] = serde_json::to_value(&usage)?;
         Ok(value)
     };
-    let limit = if request["operation"] == "generate" {
-        120
-    } else {
-        30
-    };
+    let limit = operation_timeout(request["operation"].as_str().unwrap_or_default());
     let result = tokio::select! {
         biased;
         _=cancel.cancelled()=>Err(anyhow::anyhow!("请求已取消")),
-        result=tokio::time::timeout(Duration::from_secs(limit), operation)=>result.unwrap_or_else(|_| Err(anyhow::anyhow!("WorkBuddy 工作进程超时，未自动重试"))),
+        result=tokio::time::timeout(limit, operation)=>result.unwrap_or_else(|_| Err(anyhow::anyhow!("WorkBuddy 工作进程超时，未自动重试"))),
     };
     let _ = child.start_kill();
     drop(job);
-    result.map_err(|error| request_failure(error.to_string(), usage))
+    result.map_err(|error| {
+        if possibly_billed {
+            request_failure(error.to_string(), usage)
+        } else {
+            request_not_sent(error.to_string(), usage)
+        }
+    })
 }
 
 pub(super) async fn run(
@@ -202,12 +229,8 @@ pub(super) async fn account_action(
         if !config.workbuddy.auto_checkin {
             return Ok(json!({"skipped":true,"reason":"自动签到未启用"}));
         }
-        let last = std::fs::read(&receipt_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if last.as_ref().is_some_and(|value| value["date"] == date) {
-            return Ok(json!({"skipped":true,"reason":"今天已核对过签到"}));
-        }
+        // 不按收据日期跳过：同一台机器当天可能切换账号，而 worker 自己会先查上游状态，
+        // 只在活动有效且今日未领取时补领，所以每次都交给它核对才不漏签。
     }
     let action = if operation == "startup" {
         "checkin"
@@ -241,4 +264,32 @@ pub(super) async fn account_action(
         serde_json::to_vec_pretty(&value)?,
     )?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn operation_timeouts_cover_long_generation_and_account_queries() {
+        assert_eq!(operation_timeout("generate"), Duration::from_secs(600));
+        assert_eq!(operation_timeout("checkin"), Duration::from_secs(180));
+        assert_eq!(operation_timeout("startup"), Duration::from_secs(180));
+        assert_eq!(operation_timeout("inspect"), Duration::from_secs(110));
+        assert_eq!(operation_timeout("models"), Duration::from_secs(60));
+        assert_eq!(operation_timeout("unknown"), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn worker_error_code_decides_whether_a_send_may_have_been_billed() {
+        assert!(!worker_error_possibly_billed(
+            &json!({"type":"error","code":"not_sent"})
+        ));
+        assert!(worker_error_possibly_billed(
+            &json!({"type":"error","code":"possibly_billed"})
+        ));
+        // 旧 worker 或没有明确标记的错误帧不能证明未发送，保守按可能已扣费处理。
+        assert!(worker_error_possibly_billed(&json!({"type":"error"})));
+    }
 }
