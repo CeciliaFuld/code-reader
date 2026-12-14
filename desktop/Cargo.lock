@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "code-reader-manager"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "futures-util",

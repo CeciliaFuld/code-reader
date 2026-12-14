@@ -2,27 +2,34 @@
 
 把本地项目变成可以持续追问、回看和检验理解的阅读材料。Code Reader 由 **VS Code 独立阅读页、Windows 桌面管理器和共享 Rust 后台**组成：先建立代码索引，再围绕选区或完整函数解释、追问、出题和反馈。
 
-**当前公开预览版本：0.2.12，Windows x64。** 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
+**当前公开预览版本：0.2.13，Windows x64。** 需要自行配置模型服务；安装和建立本地索引不会自动发起 AI 生成。首次项目知识框架由用户手动建立，并可能产生模型费用。
 
-[下载 Windows 便携包](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.12/code-reader-desktop-win32-x64-0.2.12.zip) · [查看 0.2.12 Release](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.12) · [完整配置说明](docs/configuration.md) · [版本记录](CHANGELOG.md)
+[下载 Windows 便携包](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.13/code-reader-desktop-win32-x64-0.2.13.zip) · [查看 0.2.13 Release](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.13) · [完整配置说明](docs/configuration.md) · [版本记录](CHANGELOG.md)
 
 ## 下载与版本
 
 | 你要做什么 | 入口 |
 | --- | --- |
-| 首次安装并使用 | [Windows x64 便携 ZIP](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.12/code-reader-desktop-win32-x64-0.2.12.zip)，包含管理器、后台和 VSIX |
-| 已有同版本管理器与后台，安装 VS Code 扩展 | [独立 VSIX](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.12/code-reader-win32-x64-0.2.12.vsix) |
-| 核对下载文件 | [SHA256SUMS.txt](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.12/SHA256SUMS.txt) · [发布清单](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.12/release-manifest.json) |
-| 阅读或自行构建源码 | [main 分支](https://github.com/CeciliaFuld/code-reader/tree/main) · [0.2.12 源码快照](https://github.com/CeciliaFuld/code-reader/tree/v0.2.12) |
+| 首次安装并使用 | [Windows x64 便携 ZIP](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.13/code-reader-desktop-win32-x64-0.2.13.zip)，包含管理器、后台和 VSIX |
+| 已有同版本管理器与后台，安装 VS Code 扩展 | [独立 VSIX](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.13/code-reader-win32-x64-0.2.13.vsix) |
+| 核对下载文件 | [SHA256SUMS.txt](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.13/SHA256SUMS.txt) · [发布清单](https://github.com/CeciliaFuld/code-reader/releases/download/v0.2.13/release-manifest.json) |
+| 阅读或自行构建源码 | [main 分支](https://github.com/CeciliaFuld/code-reader/tree/main) · [0.2.13 源码快照](https://github.com/CeciliaFuld/code-reader/tree/v0.2.13) |
 
 源码已提交到 `main`，发布附件位于 Release 页的 **Assets**。`Source code (zip/tar.gz)` 是源码归档；直接使用软件请下载上表的便携 ZIP。当前发布标记为 **Pre-release（预览版）**，请使用带版本号的链接进入下载页。
 
-## 0.2.12 新增与改进
+## 0.2.13 新增与改进
 
-以下包含 0.2.10–0.2.12 的更新：
+以下包含 0.2.13 的修复与 0.2.10–0.2.12 的既有能力：
 
 | 功能 | 使用方式 |
 | --- | --- |
+| 会话终态与计费归类 | 断连、取消、失败或重启后不再停在“等待确认/进行中”；未发送、被拒绝或发送前取消的请求不计入预算与未知费用 |
+| 金额预算提前拦截 | 开启日/月金额预算时，Qoder、WorkBuddy 与按倍率/费用未知通道在报价阶段即提示被阻止；需取消金额预算或改用有明确单价的通道 |
+| 缓存命中单价与估算口径 | 模型价格行可另填“缓存命中/百万 tokens”；未填时按未命中价保守估算，费用统一标为估算（Qoder/WorkBuddy 仍显示实际 credits） |
+| 项目访问策略 | 管理器 **AI 连接 → 项目访问策略** 按项目设置正常 / 仅官方通道 / 仅本地处理；阅读页显示当前策略 |
+| 项目总述生命周期 | 管理器创建前刷新索引；切页后顶部横幅仍可停止；准备与生成阶段均可取消，单次生成最长约十分钟 |
+| 旧轮评分与模型选择 | 加载最近 30 轮以外的旧轮次后评分不再回退；管理器改日常角色后项目自定义模型跟随更新；切换对话期间不丢草稿 |
+| 迁移与检索 | 旧资料迁移保留记忆库、对话归档/草稿/教学选项与模型账本；中文短关键词可检索；`data/models/build` 等目录源码可正常讲解 |
 | 独立阅读页 | 从 Code Reader 活动栏或编辑器标题栏打开，在独立标签中阅读、追问和查看文件历史 |
 | 项目总览记忆库 | 点击醒目的 **项目总览记忆库创建**，用项目梳理模型生成用途、模块职责、入口数据流和阅读路线 |
 | 项目与模型切换 | 按项目保存日常模型选择；发送前同步共享配置，保存连接时保留已选角色 |
@@ -30,7 +37,7 @@
 | DeepSeek 思考强度 | 官方与中转分别选择 **关闭 / 低 / 高 / 最高**，默认关闭；阅读页显示当前强度 |
 | 更长回答与可选预算 | 默认输出上限 **30000 tokens**，软件可设置为 1–65536；日/月金额预算默认留空，也可一键 **不限制金额** |
 
-同时改进 DeepSeek 空正文、输出截断和上下文超限的错误提示；长请求最长等待十分钟，Qoder 与 WorkBuddy 生成同样适用。模型与中转服务仍须支持对应参数和输出长度。完整变更见 [CHANGELOG](CHANGELOG.md)。
+同时改进 DeepSeek 空正文、输出截断和上下文超限的错误提示；长请求最长等待十分钟，Qoder 与 WorkBuddy 生成同样适用。0.2.13 重点修复审阅发现的会话终态、计费归类、预算拦截、迁移保留、旧轮评分与客户端状态同步问题。模型与中转服务仍须支持对应参数和输出长度。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
 ![Code Reader 架构图](docs/architecture.png)
 
@@ -57,7 +64,7 @@
 
 ### 2. 解压并安装扩展
 
-1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.12.zip`，解压到自己可读写的固定目录。
+1. 下载 Release 中的 `code-reader-desktop-win32-x64-0.2.13.zip`，解压到自己可读写的固定目录。
 2. 保留 `code-reader-manager.exe`、`code-reader-backend.exe` 和 `code-reader.vsix` 在同一目录，运行管理器。
 3. 进入 **安装与环境**，核对 VS Code 路径、此包的 VSIX 和日常使用的 VS Code 配置文件，点击 **确认安装**。也可在 VS Code 扩展菜单中选择 **从 VSIX 安装…**。
 4. 默认资料目录是 `%LOCALAPPDATA%/CodeReader/data`。管理器与阅读页必须使用同一资料目录；自定义位置和故障处理见[配置说明](docs/configuration.md#资料目录与两端连接)。
@@ -118,7 +125,7 @@
 
 | 现象 | 处理方式 |
 | --- | --- |
-| 只找到 tag 或源码压缩包，找不到可运行软件 | 打开 [0.2.12 Release](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.12)，在 **Assets** 下载便携 ZIP；上方也提供了直接下载链接 |
+| 只找到 tag 或源码压缩包，找不到可运行软件 | 打开 [0.2.13 Release](https://github.com/CeciliaFuld/code-reader/releases/tag/v0.2.13)，在 **Assets** 下载便携 ZIP；上方也提供了直接下载链接 |
 | 初次打开和 VS Code 聊天混在一起 | 点击 **Code Reader → 打开独立阅读页**；活动栏提供入口，实际对话在独立编辑器标签中 |
 | 换项目或模型后仍显示旧配置 | 在管理器保存连接和角色，回到阅读页 **配置与连接 → 同步配置**；核对当前项目、通道、模型及两端资料目录 |
 | “没有返回可显示的正文” | 核对思考强度和输出上限；旧版较小额度可能只够思考。可先关闭或降低思考，再按需要调高上限；查看页面中的具体错误 |
@@ -129,7 +136,7 @@
 
 ## 更新模型与升级软件
 
-新模型无需等待软件改版：手动刷新模型目录，或按服务商文档添加准确模型 ID；保存价格或明确选择费用未知模式，再绑定所需角色。现有模型不会自动切换，价格也不会自动更新。协议发生变化时可能需要软件适配。0.2.12 之后的未发布本地修复见 [版本记录](CHANGELOG.md) 顶部。
+新模型无需等待软件改版：手动刷新模型目录，或按服务商文档添加准确模型 ID；保存价格或明确选择费用未知模式，再绑定所需角色。现有模型不会自动切换，价格也不会自动更新。协议发生变化时可能需要软件适配。完整变更见 [版本记录](CHANGELOG.md)。
 
 升级前关闭管理器及正在使用伴读的 VS Code 窗口，等待约 30 秒让旧后台退出。备份原资料目录，把新包解压到新的程序目录，保留原资料，再安装新版 VSIX。管理器或扩展首次连接资料目录时会自动导入旧版 VS Code 资料，迁移会保留旧资料中的记忆库，以及对话归档、草稿和教学选项；迁移只读旧目录，仍建议先备份原资料目录。显式设置的 `codeReader.dataDir`、`codeReader.backendPath`、`codeReader.managerPath` 会覆盖自动发现配置，需要同步核对。仅替换程序不能保证运行中的旧后台已更新。
 
@@ -153,7 +160,7 @@ npm --prefix extension ci
 npm --prefix extension run package
 ./scripts/desktop-build.ps1 -Task stage `
   -BackendExe ./target/release/code-reader-backend.exe `
-  -Vsix ./extension/code-reader-win32-x64-0.2.12.vsix
+  -Vsix ./extension/code-reader-win32-x64-0.2.13.vsix
 ```
 
 原生管理器输出在 `desktop/target/release/`，便携包输出在 `artifacts/`。源码、工具链版本和平台会影响二进制哈希；本次发布资产的校验值见 Release 附件。
